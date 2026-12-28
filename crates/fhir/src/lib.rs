@@ -4,6 +4,7 @@
 
 mod apply;
 mod assume;
+mod backfill;
 mod basis;
 mod builtin;
 mod bundle;
@@ -46,6 +47,7 @@ mod tests;
 
 pub use apply::apply_reads;
 pub use assume::{fingerprint, ASSUMPTIONS};
+pub use backfill::{run_backfills, run_backfills_within, Limits as BackfillLimits};
 pub use basis::{basis_arg, token as basis_token, tokens as basis_tokens, BASIS};
 pub use builtin::{install_builtin_terminology, BUILTIN_PACKAGE};
 pub use bundle::transaction;
@@ -75,8 +77,8 @@ pub use package::{
     cards_dir, collect_superseded, cross_version_dir, default_r4_registry_specs,
     expression_clash_dir, extension_copies_dir, extra_dir, install_package_dir, ips_package,
     minir4_dir, newer_terminology_dir, patient_match_dir, r4_dir, r4_examples_dir, reload_catalog,
-    run_backfills, sdc_dir, share_catalog, stage_package_dir, version_clash_dir, watch_catalog,
-    CatalogWatcher, R4_CORE_PACKAGE, SDC_PACKAGE,
+    sdc_dir, share_catalog, stage_package_dir, version_clash_dir, watch_catalog, CatalogWatcher,
+    R4_CORE_PACKAGE, SDC_PACKAGE,
 };
 pub use prepared::{install_prepared, write_prepared, PreparedBundle, BUNDLE_FILE};
 pub use refhir_persistence::ConformanceStore;
@@ -85,6 +87,7 @@ pub use run::{
     stamp_stored_json, RunError, RunResult, CONTROL_ARGS, MAX_OCC_FAILURES, PROVENANCE,
 };
 pub use scopes::{narrow_scopes, scope_allows, ResourceScope};
+pub use sdc::criteria_within_scopes;
 pub use search::{
     add_param, definitions_stamp, join_repeated, resource_in_compartment, take_search_work,
     Criteria, SortOrder, Work as SearchWork, AND, DEFAULT_COUNT, HANDLING, PATIENT_COMPARTMENT,
@@ -100,4 +103,6 @@ pub mod search_index {
     };
 }
 pub use terms::INSTANCE;
-pub use text::{fold, start_text_rows, TextRows, MAX_TERMS, TEXT_ROWS_VERSION};
+pub use text::{
+    fold, start_text_rows, start_text_rows_within, TextRows, MAX_TERMS, TEXT_ROWS_VERSION,
+};

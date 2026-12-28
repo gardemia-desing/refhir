@@ -226,4 +226,6 @@ mod sync_shared_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod token_system_tests;
+#[cfg(test)]
 mod trust_tests;

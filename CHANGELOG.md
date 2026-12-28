@@ -239,6 +239,17 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   server runs these backfills as it starts, before it answers requests. The migration is
   forward-only. Back up the database first, as for any migration
   ([Schema migrations](docs/migrations.md)).
+- **The indexing that follows an upgrade reads each resource type once, in a bounded amount of
+  memory.** Before, the server read every resource of a type again for each job that waited for it,
+  and held all the index keys of the type in memory. Now one pass does the work of all the jobs, and
+  the memory does not grow with the number of resources. A database with many resources of one type
+  is ready sooner after an upgrade. If the server stops half way, the next start continues from there,
+  as before ([The indexing after an upgrade](docs/migrations.md#the-indexing-after-an-upgrade)).
+- **A build of text rows uses a bounded amount of memory.** With `[search] text_rows = true`, a start
+  that builds the rows again held all the text rows of a resource type in memory. Now it compares
+  them 64 MB at a time. It also leaves a row that is correct as it is. Before, it wrote every text
+  row of a resource again when one of them was out of date
+  ([Search](docs/configuration.md#search-search)).
 - **A live sorted search changes only the entries that a commit wrote.** Before, each write that
   touched a live query ran the whole search again. Now the server keeps the last result of a plain
   sorted search whose page holds every match. It searches only the resources that the commits
@@ -330,6 +341,49 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   query (`user/Observation.rs?category=vital-signs`) or by a Binary's `securityContext`. Now such a
   message is refused with `forbidden`. A type that the token's scopes do not name was refused before
   too, and so was a history for a token bound to one patient.
+- **A chain or `_has` needs the scope for every type it reads, wherever the search runs.** With SMART
+  scopes, a search could depend on a type that the token may not search. Now every link of a chain
+  or a `_has` is checked, also in a conditional create, update or delete, in a conditional reference
+  and in a transaction entry, and is a `403` without the scope. A query in a Questionnaire finds
+  nothing without it. The de-identified view checks every link too. See
+  [Search](docs/fhir-api.md#search).
+- **A token limited to one patient stays limited through every link.** The limit now holds for all
+  that a chain, a `_has`, `_include` or `_revinclude` reaches, and in a query in a Questionnaire. See
+  [Search](docs/fhir-api.md#search).
+- **The scope check of a chain with no types stays short.** It follows each type once for each link of
+  the chain, however many links the name has.
+- **The whole name of a `_has` is read.** What came after the fourth part of the name was ignored, so
+  `_has:Encounter:subject:service-provider:Organization.name:exact` was not exact, and a `_has` that
+  leads to another `_has` was a `400`.
+- **A chain with no type works when the parameter and its element have different names.**
+  `Patient?general-practitioner.identifier=urn:x|abc` was a `400` that named AdverseEvent, because
+  the server looked for an element called `general-practitioner`. Now the server takes the types from
+  the `SearchParameter`. A type that does not have the chained parameter is left out, so
+  `Observation?subject.name=ann` works too: it was refused because a Group has no `name`. The search
+  is a `400` only when no type has the parameter, and the message names the types. A chain that leads
+  to more than 2,000 types is also a `400`. Chains that name their type, and `_has`, are unchanged.
+  See [Search](docs/fhir-api.md#search).
+- **A token search that names a system and no code finds every element of that system.**
+  `Practitioner?identifier=http://example.org/licence|` found nothing. Now it finds each Practitioner
+  with an identifier in that system, as R4 says. It works for an `Identifier`, a `Coding`, a
+  `CodeableConcept` and a `ContactPoint`, with `:not`, in a comma list with other values, through a
+  chain and `_has`, and in a live query, a Subscription's criteria and the query of a SMART scope.
+  `Task?owner:identifier=http://example.org/staff|` finds the Tasks whose owner has an identifier in
+  that system. Every `:identifier` search now reads index rows. Before, it read every resource of the
+  type. A write makes one more index row for each system in a token parameter, and up to three for
+  each reference that holds an identifier. **Schema migration 11 (16 in the shared tenant layout)
+  makes the first start after an upgrade add these rows for the resources that are stored.** The
+  server does this as it starts, before it answers requests. The migration is forward-only. Back up
+  the database first ([Schema migrations](docs/migrations.md)). A Tantivy search index is built again
+  ([Search](docs/fhir-api.md#search)).
+- **A token search that names a code and no system (`|[code]`) finds the elements that have no
+  system.** `Practitioner?identifier=|abc` found nothing. Now it finds each Practitioner with an
+  identifier `abc` that has no `system`, as R4 says, and not one whose `abc` is in a system.
+  `Task?owner:identifier=|u1` did the opposite: it found `u1` in any system. Now it finds only an
+  identifier with no system. **A client that wrote `owner:identifier=|u1` to find the value in any
+  system must write `owner:identifier=u1`.** It works wherever `[system]|` does. A conditional create
+  or update with `identifier=|abc` now finds the resource that is there. The index rows do not change.
+  See [Search](docs/fhir-api.md#search).
 - **A full tenant refuses writes over `/sync` too.** A tenant over its `storage_bytes` limit refused
   REST writes with `507`, but took every write a `/sync` socket sent. Now such a mutation fails with
   a `too-costly` outcome, also on a socket that was open before. Reads and deletes go on. See
@@ -425,6 +479,24 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   (8 patients, 7,224 Observations), it decodes 476 of the 24,378.
 - **A chain compares the type of a reference, not only its id.** A chain that found `Patient/1` also
   matched a reference to `Group/1`. Now it matches `Patient/1` only.
+- **A Subscription's `$websocket` needs the scope for every type its criteria reach.** Opening one is
+  a `403` unless the token may search, without a query limit, the type of the criteria and the types
+  behind each `_has` and chain, as for a token that writes the Subscription. See
+  [Subscriptions](docs/fhir-api.md#subscriptions).
+- **An element with an extension and no value exists.** FHIR writes such an element only as its `_name`
+  member, for example a phone number whose `_system` holds a `data-absent-reason`. FHIRPath took it for
+  absent, so an invariant that asks for the element refused the resource: `cpt-2` for that phone
+  number, `ext-1` for an extension with only `_valueString`. Now `exists()`, `count()`, `children()`
+  and `descendants()` find it, `hasValue()` is false, and an operator that needs its value gets
+  nothing. This holds for choice elements (`_valueString`) and for `null` in an array too. The
+  extensions of any primitive are also read as a member (`birthDate.extension`), and `dom-3` accepts a
+  contained resource that only such an extension refers to. Two things follow:
+  - A rule that compares an element if it exists is not met by one with no value: `tim-4`, `tim-5` and
+    `ras-2` now refuse a duration, a period or a probability that has only an extension.
+  - A search treats the element as missing, as before. One parameter reads it differently: a Patient
+    whose `_deceasedBoolean` or `_deceasedDateTime` has no value was found by `deceased=false`, and now
+    by `deceased:missing=true`. The first start after an upgrade corrects the index entry of a Patient
+    stored before, as schema migration 11 indexes it again.
 
 ### Security
 

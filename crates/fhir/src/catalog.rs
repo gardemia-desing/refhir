@@ -918,8 +918,8 @@ impl Catalog {
         Arc::as_ptr(&self.core) as usize
     }
 
-    /// A hash of the search parameters and compartments, the same for two catalogs that search
-    /// alike.
+    /// A hash of the search parameters and compartments, and of how values become keys, the same for
+    /// two catalogs that search alike.
     pub fn search_fingerprint(&self) -> u64 {
         use std::fmt::Write;
         use std::hash::Hasher;
@@ -931,6 +931,7 @@ impl Catalog {
             }
         }
         let mut feed = Feed(std::collections::hash_map::DefaultHasher::new());
+        let _ = write!(feed, "{}", crate::extract::KEYS);
         for model in self.core.types.values() {
             let _ = write!(feed, "{}", model.name);
             for param in &model.params {
@@ -1695,9 +1696,9 @@ mod tests {
         use refhir_database::Database;
         use refhir_sqlite::SqlitePersistence;
 
+        use crate::backfill::run_backfills;
         use crate::package::{
-            extra_dir, install_package_dir, minir4_dir, publish, run_backfills,
-            stage_package_deferred,
+            extra_dir, install_package_dir, minir4_dir, publish, stage_package_deferred,
         };
 
         let store = SqlitePersistence::open_in_memory().unwrap();

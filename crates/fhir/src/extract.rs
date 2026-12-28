@@ -5,13 +5,14 @@
 //! index expression. Number and quantity prefixes narrow to a sortable range.
 //! The matcher still applies implicit precision.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use refhir_fhirpath::{days_in_month, Expr, Host, Model};
 use refhir_types::{
-    number_key, number_range, pair_key, pair_range, quantity_key, quantity_range, string_at_most,
-    string_exact, string_interval, string_key, string_span, token_key, valid_id,
-    wide_pair_interval, wide_pair_key, IndexId, Interval,
+    identifier_interval, identifier_key, number_key, number_range, pair_key, pair_range,
+    quantity_key, quantity_range, string_at_most, string_exact, string_interval, string_key,
+    string_span, token_key, valid_id, wide_pair_interval, wide_pair_key, IndexId, Interval,
 };
 use serde_json::Value;
 
@@ -57,6 +58,12 @@ pub enum Sorting {
     /// are not values of the resource (full text, a filter).
     No,
 }
+
+/// The version of what `Extractor::keys` makes of a resource. Bump it when the keys change: a search
+/// index on disk that an older release wrote is then built again. (The database's own index rows
+/// are written again by a schema migration.)
+/// 1: 0.2.1 and before. 2: a token by its system alone, and a reference by its identifier.
+pub(crate) const KEYS: u32 = 2;
 
 /// A bare id stands for at most this many resource types. A reference parameter that can point at
 /// more (`Task?subject` points at any resource) would read an index range for each of them, and an
@@ -322,7 +329,12 @@ impl Extractor {
                 Some(intervals) => Probe::Pairs(intervals),
                 None => {
                     let first = query.split('$').next().unwrap_or(query);
-                    probe_kind(parts.first().map(|part| part.kind), first)
+                    let kind = parts.first().map(|part| part.kind);
+                    // Only a parameter of its own is indexed by the system alone.
+                    if kind == Some(SearchKind::Token) && names_a_system(first) {
+                        return Probe::Scan;
+                    }
+                    probe_kind(kind, first)
                 }
             },
             Source::Near => match Near::parse(query).and_then(|near| near.cells()) {
@@ -380,12 +392,15 @@ impl Extractor {
     /// written from `path_strings`, which is the list of values `path_match` compares; a token key
     /// holds the whole token behind its length, and a string key the lowercased value followed by
     /// a NUL; so the range holds exactly the resources with a value equal to the token, or starting
-    /// with the lowercased prefix. (A bare id for a reference parameter selects several token
-    /// ranges, one for each type it can point at. That holds only because `matches_op` reads the id
-    /// as the same set of `Type/id` references: the probe and the matcher must expand it alike.)
-    /// Two things break that and are refused. An expression that asks the world something when it
+    /// with the lowercased prefix. A system alone (`[system]|`) and the identifier of a reference
+    /// (`identifier_range`) are texts of their own (`path_tokens`), keyed and compared the same way.
+    /// (A bare id for a reference parameter selects several token ranges, one for each type it can
+    /// point at. That holds only because `matches_op` reads the id as the same set of `Type/id`
+    /// references: the probe and the matcher must expand it alike.)
+    /// Three things break that and are refused. An expression that asks the world something when it
     /// is read (a referenced resource, the clock, a profile, a value set) can disagree with keys
-    /// saved earlier. And a NUL in a string query would match the NUL that ends every string key.
+    /// saved earlier. A NUL in a string query would match the NUL that ends every string key. And a
+    /// code with no system (`|[code]`) reads the keys of the code in any system.
     ///
     /// This trusts the keys: they are as the code that reads them would write them. After a release
     /// that changes how a value is turned into keys, rows saved by the old release keep their old
@@ -396,7 +411,8 @@ impl Extractor {
             return false;
         }
         match self.kind {
-            SearchKind::Token | SearchKind::Reference | SearchKind::Uri => true,
+            SearchKind::Token | SearchKind::Reference => code_with_no_system(query).is_none(),
+            SearchKind::Uri => true,
             SearchKind::String => !query.contains('\0'),
             _ => false,
         }
@@ -454,7 +470,8 @@ impl Extractor {
     /// it `OPEN_END_KEY` has only the key of its start until it is written again.
     ///
     /// A composite is complete for a query that its pair keys narrow (`pair_probe`). Schema
-    /// migration 5 (6 on Postgres) rebuilt each composite index when pair keys were added.
+    /// migration 5 (6 on Postgres) rebuilt each composite index when pair keys were added, and
+    /// migration 11 each token and reference index when `KEYS` became 2.
     pub fn index_is_complete(&self, base: &str, query: &str) -> bool {
         if let Source::Composite { focus, parts } = &self.source {
             return pair_probe(parts, query).is_some()
@@ -576,6 +593,23 @@ impl Extractor {
                 .map(|key| (index.clone(), key))
                 .into_iter()
                 .collect();
+        }
+        if let (Source::Path(expr), SearchKind::Token | SearchKind::Reference) =
+            (&self.source, self.kind)
+        {
+            let PathTokens { values, others, .. } =
+                path_tokens(self.kind, expr, resource, path_model, host);
+            let mut rows = token_rows(index, id, &values);
+            if self.keys_identifiers() {
+                rows.extend(
+                    others
+                        .iter()
+                        .map(|token| (index.clone(), identifier_key(token, id))),
+                );
+            } else {
+                rows.extend(token_rows(index, id, &others));
+            }
+            return rows;
         }
         let (values, open, pairs) = self.key_reads(resource, id, path_model, host);
         let mut rows = match self.probe("") {
@@ -850,13 +884,29 @@ impl Extractor {
         path_model: &Model,
         host: &dyn Host,
     ) -> bool {
-        let Source::Path(expr) = &self.source else {
+        let (Source::Path(expr), SearchKind::Reference) = (&self.source, self.kind) else {
             return false;
         };
-        let (system, value) = expected.split_once('|').unwrap_or(("", expected));
-        focus_nodes(expr, resource, path_model, host)
-            .iter()
-            .any(|node| reference_identifier(node, system, value))
+        let read = path_tokens(self.kind, expr, resource, path_model, host);
+        if let Some(value) = code_with_no_system(expected) {
+            return read.no_system.iter().any(|text| text == value);
+        }
+        let expected = identifier_query(expected);
+        read.others.iter().any(|token| *token == expected)
+    }
+
+    /// The range of this parameter's index that holds the resources whose reference has the
+    /// identifier `query` asks for (`owner:identifier=system|value`). For a value with no system
+    /// (`|value`) it is the range of the value in any, and `index_proves` is false. `None` for a
+    /// parameter that is not a reference.
+    pub fn identifier_range(&self, query: &str) -> Option<Interval> {
+        self.keys_identifiers()
+            .then(|| identifier_interval(&identifier_query(query)))
+    }
+
+    /// Whether `keys` gives a resource a key for the identifier of each reference.
+    fn keys_identifiers(&self) -> bool {
+        self.kind == SearchKind::Reference && matches!(self.source, Source::Path(_))
     }
 
     pub fn matches(
@@ -973,10 +1023,14 @@ impl Extractor {
         }
     }
 
+    /// Whether the resource has a value for the parameter, for `:missing`. An element that is there
+    /// with an extension and no value is missing (R4 search.html 3.1.1.4.4).
     fn has_value(&self, resource: &Value, path_model: &Model, host: &dyn Host) -> bool {
         !self.indexed_values(resource, path_model, host).is_empty()
             || match &self.source {
-                Source::Path(expr) => !eval_items(expr, resource, path_model, host).is_empty(),
+                Source::Path(expr) => eval_items(expr, resource, path_model, host)
+                    .iter()
+                    .any(|item| !item.lacks_value()),
                 Source::Age => !age_years(resource, host).is_empty(),
                 Source::Narrative => !narrative_text(resource).is_empty(),
                 Source::Content => resource_strings(resource).next().is_some(),
@@ -1199,9 +1253,12 @@ fn pair_keys_at(
 fn pair_probe(parts: &[Part], query: &str) -> Option<Vec<Interval>> {
     let (first, second) = pair_parts(parts)?;
     let (token, value) = query.split_once('$')?;
-    if value.contains('$') || probe_kind(Some(first.kind), token) != Probe::Token(token) {
+    if value.contains('$') || names_a_system(token) {
         return None;
     }
+    let Probe::Token(token) = probe_kind(Some(first.kind), token) else {
+        return None;
+    };
     let values = match second.kind {
         SearchKind::Number => match number_probe(value) {
             Probe::Range(interval) => vec![interval],
@@ -1234,7 +1291,9 @@ fn pair_probe(parts: &[Part], query: &str) -> Option<Vec<Interval>> {
 
 fn probe_kind(kind: Option<SearchKind>, query: &str) -> Probe<'_> {
     match kind {
-        Some(SearchKind::Token | SearchKind::Reference | SearchKind::Uri) => Probe::Token(query),
+        // The keys of a code say nothing of a missing system, so they are read for the code in any.
+        Some(SearchKind::Token) => Probe::Token(code_with_no_system(query).unwrap_or(query)),
+        Some(SearchKind::Reference | SearchKind::Uri) => Probe::Token(query),
         Some(SearchKind::String) => Probe::Prefix(query),
         Some(SearchKind::Date) => date_probe(query),
         Some(SearchKind::Number) => number_probe(query),
@@ -1622,18 +1681,142 @@ fn identifier_of_type(node: &Value, system: &str, code: &str, value: &str) -> bo
     })
 }
 
-fn reference_identifier(node: &Value, system: &str, value: &str) -> bool {
-    let Some(identifier) = node.get("identifier") else {
-        return false;
+/// The value that asks a token parameter for every element of `system`, whatever its code
+/// (`[system]|`). An element is also indexed under it.
+fn system_token(system: &str) -> String {
+    format!("{system}|")
+}
+
+/// Whether `query` is a system with no code after it (`[system]|`).
+pub(crate) fn names_a_system(query: &str) -> bool {
+    query.len() > 1 && query.ends_with('|')
+}
+
+/// The code that `query` asks for on an element that has no system (`|[code]`). A code with nothing
+/// before it (`[code]`) is for that code in any system, or in none.
+fn code_with_no_system(query: &str) -> Option<&str> {
+    query.strip_prefix('|').filter(|code| !code.is_empty())
+}
+
+/// The elements that `json` holds: each coding of a `CodeableConcept`, or the `Identifier`, `Coding`
+/// or `ContactPoint` itself.
+fn token_elements(json: &Value) -> &[Value] {
+    match json.get("coding").and_then(|item| item.as_array()) {
+        Some(codings) => codings,
+        None => std::slice::from_ref(json),
+    }
+}
+
+/// The text of an element's `name`, when it has one.
+fn text_of<'a>(node: &'a Value, name: &str) -> Option<&'a str> {
+    node.get(name)
+        .and_then(|item| item.as_str())
+        .filter(|text| !text.is_empty())
+}
+
+/// Adds the `system_token` of each element that `json` holds. An element needs no code for it, and
+/// a system is added once however many elements have it.
+fn push_systems(systems: &mut Vec<String>, json: &Value) {
+    for system in token_elements(json)
+        .iter()
+        .filter_map(|node| text_of(node, "system"))
+    {
+        let token = system_token(system);
+        if !systems.contains(&token) {
+            systems.push(token);
+        }
+    }
+}
+
+/// Adds the value of an `Identifier` or a `ContactPoint`, or the code of a `Coding`, of each element
+/// that `json` holds and that has no system. A plain `code` (`Patient.gender`) is not such an
+/// element: its value set gives it a system, which the resource does not write.
+fn push_no_system(codes: &mut Vec<String>, json: &Value) {
+    codes.extend(
+        token_elements(json)
+            .iter()
+            .filter(|node| text_of(node, "system").is_none())
+            .filter_map(|node| text_of(node, "value").or_else(|| text_of(node, "code")))
+            .map(str::to_string),
+    );
+}
+
+/// Adds what a search with `:identifier` can ask of a reference: the value of its identifier in any
+/// system (`|value`), the value in its own (`system|value`), and the system alone (`system|`).
+fn push_identifier(tokens: &mut Vec<String>, identifier: &Value) {
+    let (system, value) = (text_of(identifier, "system"), text_of(identifier, "value"));
+    if let Some(value) = value {
+        tokens.push(format!("|{value}"));
+    }
+    if let Some(system) = system {
+        tokens.push(system_token(system));
+        if let Some(value) = value {
+            tokens.push(format!("{system}|{value}"));
+        }
+    }
+}
+
+/// The value of an `:identifier` search as `push_identifier` writes it. `value` is for the value in
+/// any system, whose key is `|value`. A search for `|value`, the value with no system, reads that
+/// key too, and then asks each reference whether its identifier has a system.
+fn identifier_query(query: &str) -> Cow<'_, str> {
+    if query.contains('|') {
+        Cow::Borrowed(query)
+    } else {
+        Cow::Owned(format!("|{query}"))
+    }
+}
+
+/// What a token or a reference parameter reads from a resource (`path_tokens`).
+#[derive(Default)]
+struct PathTokens {
+    /// Its values, as `path_strings` gives them.
+    values: Vec<String>,
+    /// What else has a key: the system alone for a token (`push_systems`), and the identifier for a
+    /// reference (`push_identifier`).
+    others: Vec<String>,
+    /// The codes with no system (`push_no_system`), of the identifiers for a reference. They have no
+    /// key of their own: the keys of the code in any system hold them, and a search checks each row.
+    no_system: Vec<String>,
+}
+
+/// What a search can ask of the elements of a token or a reference parameter, from one read of the
+/// resource.
+fn path_tokens(
+    kind: SearchKind,
+    expr: &Expr,
+    resource: &Value,
+    path_model: &Model,
+    host: &dyn Host,
+) -> PathTokens {
+    let mut tokens = PathTokens::default();
+    let read = |tokens: &mut PathTokens, json: &Value| match kind {
+        SearchKind::Token => {
+            push_systems(&mut tokens.others, json);
+            push_no_system(&mut tokens.no_system, json);
+        }
+        SearchKind::Reference => {
+            if let Some(identifier) = json.get("identifier") {
+                push_identifier(&mut tokens.others, identifier);
+                push_no_system(&mut tokens.no_system, identifier);
+            }
+        }
+        _ => {}
     };
-    let actual = identifier.get("value").and_then(|item| item.as_str());
-    if actual != Some(value) {
-        return false;
+    if let Some(found) = refhir_fhirpath::member_values(expr, resource, path_model) {
+        for json in found {
+            tokens.values.extend(encode_json(kind, json));
+            read(&mut tokens, json);
+        }
+        return tokens;
     }
-    if system.is_empty() {
-        return true;
+    for item in &eval_items(expr, resource, path_model, host) {
+        tokens.values.extend(encode_value(kind, item));
+        if let refhir_fhirpath::Value::Node { json, .. } = item {
+            read(&mut tokens, json);
+        }
     }
-    identifier.get("system").and_then(|item| item.as_str()) == Some(system)
+    tokens
 }
 
 fn path_strings(
@@ -1692,10 +1875,30 @@ fn path_match<S: AsRef<str>>(
 ) -> bool {
     match kind {
         SearchKind::Token | SearchKind::Reference => {
-            let values = path_strings(kind, expr, resource, path_model, host);
+            let token = kind == SearchKind::Token;
+            let no_system = |wanted| code_with_no_system(wanted).filter(|_| token);
+            // The value asks for more of an element than its own text.
+            let others = token
+                && expected
+                    .iter()
+                    .map(AsRef::as_ref)
+                    .any(|wanted| names_a_system(wanted) || no_system(wanted).is_some());
+            let mut read = if others {
+                path_tokens(kind, expr, resource, path_model, host)
+            } else {
+                PathTokens {
+                    values: path_strings(kind, expr, resource, path_model, host),
+                    ..PathTokens::default()
+                }
+            };
+            read.values.append(&mut read.others);
             expected
                 .iter()
-                .any(|wanted| token_match(op, &values, wanted.as_ref()))
+                .map(AsRef::as_ref)
+                .any(|wanted| match no_system(wanted) {
+                    Some(code) => token_match(op, &read.no_system, code),
+                    None => token_match(op, &read.values, wanted),
+                })
         }
         SearchKind::Uri => {
             let values = path_strings(kind, expr, resource, path_model, host);
@@ -3443,6 +3646,44 @@ mod tests {
         assert_eq!(concept.probe("a$b"), Probe::Token("a"));
     }
 
+    /// R4 refuses a `ContactPoint` that has a value and no system (`cpt-2`), so a search of what is
+    /// stored (`tests/token_systems.rs`) cannot show that one is found.
+    #[test]
+    fn a_contact_point_with_no_system_is_found_by_its_value_and_not_one_that_has_one() {
+        let host = EmptyHost;
+        let model = Model::new();
+        let index = IndexId::new("Patient/telecom");
+        let telecom = parameter("telecom", "token", "Patient.telecom");
+        for (points, no_system) in [
+            (json!([{"value": "1"}]), true),
+            (
+                json!([{"system": "sms", "value": "1"}, {"value": "1"}]),
+                true,
+            ),
+            (json!([{"system": "sms", "value": "1"}]), false),
+            (
+                json!([{"system": "sms", "value": "1"}, {"value": "2"}]),
+                false,
+            ),
+        ] {
+            let patient = json!({"resourceType": "Patient", "telecom": points});
+            for (query, expected) in [("|1", no_system), ("1", true)] {
+                assert_eq!(
+                    telecom.matches(&patient, query, &model, &host),
+                    expected,
+                    "{query} {points}"
+                );
+            }
+            // The range that `|1` reads holds them all, so a match is one that is checked.
+            assert_eq!(telecom.probe("|1"), Probe::Token("1"));
+            assert!(telecom
+                .keys(&patient, "p1", &index, &model, &host)
+                .iter()
+                .any(|(_, key)| token_interval("1").contains(key)));
+        }
+        assert!(telecom.index_proves("1") && !telecom.index_proves("|1"));
+    }
+
     #[test]
     fn uri_match_is_exact() {
         let host = EmptyHost;
@@ -4561,7 +4802,9 @@ mod direct_reads {
     use refhir_fhirpath::{EmptyHost, Model};
     use serde_json::{json, Map, Value};
 
-    use super::{compile_parameter, path_strings, path_strings_by_evaluating, Source};
+    use super::{
+        compile_parameter, eval_items, path_strings, path_strings_by_evaluating, IndexId, Source,
+    };
 
     /// What the StructureDefinitions say of one element.
     struct Element {
@@ -4837,6 +5080,141 @@ mod direct_reads {
         ] {
             assert!(walked_codes.contains(wanted), "{wanted} was not walked");
         }
+    }
+
+    /// `resource` with every other primitive left without its value, in place: an extension says why
+    /// in `_name`, and `null` stands for it where the element repeats.
+    fn without_some_values(resource: &Value, position: &mut usize) -> Value {
+        let unknown = json!({"extension": [{
+            "url": "http://hl7.org/fhir/StructureDefinition/data-absent-reason",
+            "valueCode": "unknown"
+        }]});
+        match resource {
+            Value::Object(members) => {
+                let mut kept = Map::new();
+                for (name, value) in members {
+                    let primitive = |value: &Value| !value.is_object() && !value.is_array();
+                    let list = value.as_array().filter(|items| items.iter().all(primitive));
+                    if matches!(name.as_str(), "resourceType" | "id") {
+                        kept.insert(name.clone(), value.clone());
+                    } else if let Some(items) = list {
+                        let mut items = items.clone();
+                        let mut siblings = vec![Value::Null; items.len()];
+                        items[0] = Value::Null;
+                        siblings[0] = unknown.clone();
+                        kept.insert(name.clone(), Value::Array(items));
+                        kept.insert(format!("_{name}"), Value::Array(siblings));
+                    } else if primitive(value) {
+                        *position += 1;
+                        if *position % 2 == 0 {
+                            kept.insert(name.clone(), value.clone());
+                        } else {
+                            kept.insert(format!("_{name}"), unknown.clone());
+                        }
+                    } else {
+                        kept.insert(name.clone(), without_some_values(value, position));
+                    }
+                }
+                Value::Object(kept)
+            }
+            Value::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .map(|item| without_some_values(item, position))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    /// `resource` as it is with only the elements that have a value.
+    fn only_values(resource: &Value) -> Value {
+        match resource {
+            Value::Object(members) => Value::Object(
+                members
+                    .iter()
+                    .filter(|(name, _)| !name.starts_with('_'))
+                    .map(|(name, value)| (name.clone(), only_values(value)))
+                    .collect(),
+            ),
+            Value::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .filter(|item| !item.is_null())
+                    .map(only_values)
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    #[test]
+    fn an_element_without_a_value_is_no_value_of_any_parameter() {
+        let shapes = load();
+        let model = Model::from_definitions(&shapes.definitions);
+        let parameters = super::r4_fixtures("SearchParameter-");
+        let kinds: BTreeMap<String, String> = parameters
+            .iter()
+            .map(|parameter| {
+                (
+                    parameter["url"].as_str().unwrap().to_string(),
+                    parameter["type"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        let variant = Variant {
+            full: true,
+            stringly: false,
+        };
+        let mut resources: BTreeMap<String, (Value, Value)> = BTreeMap::new();
+        let index = IndexId::new("any");
+        let (mut compared, mut missing) = (0, 0);
+        let mut differ = BTreeSet::new();
+        for parameter in &parameters {
+            let Some(extractor) = compile_parameter(parameter, &kinds) else {
+                continue;
+            };
+            for base in parameter["base"].as_array().into_iter().flatten() {
+                let Some(base) = base.as_str() else { continue };
+                let (marked, plain) = resources.entry(base.to_string()).or_insert_with(|| {
+                    let marked = without_some_values(&shapes.resource(base, variant), &mut 0);
+                    let plain = only_values(&marked);
+                    (marked, plain)
+                });
+                let read = |resource: &Value| {
+                    (
+                        extractor.keys(resource, "r1", &index, &model, &EmptyHost),
+                        extractor.has_value(resource, &model, &EmptyHost),
+                    )
+                };
+                let found = read(marked);
+                if found != read(plain) {
+                    differ.insert(format!("{base}.{}", parameter["code"].as_str().unwrap()));
+                }
+                // A path that is walked gives the element where evaluating it does.
+                if let Source::Path(expr) = &extractor.source {
+                    if let Some(walked) = refhir_fhirpath::member_values(expr, marked, &model) {
+                        let evaluated = eval_items(expr, marked, &model, &EmptyHost);
+                        let evaluated: Vec<_> = evaluated
+                            .iter()
+                            .filter_map(refhir_fhirpath::Value::node_json)
+                            .collect();
+                        assert_eq!(walked, evaluated, "{base}.{}", parameter["code"]);
+                    }
+                }
+                compared += 1;
+                missing += usize::from(!found.1);
+            }
+        }
+        assert!(compared > 1000, "{compared}");
+        assert!(
+            missing > compared / 20,
+            "{missing} of {compared} are missing"
+        );
+        // The one parameter that asks whether its element exists: `Patient.deceased.exists() and
+        // Patient.deceased != false` is `false` where there is no element, and has no answer where
+        // there is one that does not say.
+        assert_eq!(differ, BTreeSet::from(["Patient.deceased".to_string()]));
     }
 
     fn evaluated_is_empty(

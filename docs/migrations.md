@@ -92,6 +92,16 @@ Restore and test first, and then upgrade in place:
 
 To go back, restore the backup taken in step 1.
 
+### The indexing after an upgrade
+
+A migration that changes the keys of an index queues a backfill for each resource type it touches,
+and the server runs these as it starts, before it answers requests. It reads each type once, even
+when several migrations and packages queued a backfill for it. The keys that are stored already are
+compared 64 MB at a time, so the memory it uses does not grow with the number of resources. The
+indexes are read again for each 64 MB, which adds little to a type with a hundred thousand resources
+and more to one with several hundred thousand. If the server stops half way, the next start continues
+from there.
+
 ## The migrations so far
 
 | Version | Name | What it does |
@@ -106,6 +116,7 @@ To go back, restore the backup taken in step 1.
 | 8 (SQLite), 9 (Postgres) | `binary_objects` | Adds the `binary_objects` table. It holds the size of each `Binary` object in the [object store](configuration.md#object-storage-objects). It is empty without an object store. With one, the server lists the objects that are there already once after it starts, and records their sizes. Purely additive. |
 | 9 (SQLite), 10 (Postgres) | `history_by_table` | Adds the index `documents_by_table_and_ts`. A page of a type's history then reads only that page. The migration builds the index in its transaction. On Postgres, writes to `documents` wait until the index is built. The build time grows with the number of versions that the database holds. |
 | 10 (SQLite only) | `indexes_clustered` | Stores the search index in the order of its primary key (`WITHOUT ROWID`). A range read then gets each row from the key that it reads. In a test with 300,000 rows, a read of 40 rows became about six times faster. The writes became about 40% faster. The migration copies the whole table in its transaction, at about 100,000 rows a second. It needs free disk for a second copy of the table while it runs. |
+| 11 | `token_systems` | Changes no table. A token index now holds each resource by the system of its codes too, and a reference index by the identifier of its reference. A search for a system alone (`identifier=http://example.org/licence\|`) and an `:identifier` search read these keys (see [FHIR API](fhir-api.md#search)). The migration puts each `token` and `reference` search parameter back to pending and queues a backfill, for each type that has a resource. The server runs the backfills as it starts, before it answers requests. The backfill adds the new keys, leaves the ones that are still right, and removes a key that this release no longer makes for the resource. |
 
 A replica on a database that a previous release's primary still owns waits for the primary to
 apply the migrations that this build knows. It waits as it would for any later migration. It never
@@ -130,3 +141,6 @@ Its version 14 is `history_by_table`, which adds the same index with `instance_i
 Its version 15 is `audit_id_keys`, which gives each tenant a random key. The server shows a tenant
 the ids of its audit and request log rows under that key. So the ids do not show how many rows
 other tenants wrote. Ids that a tenant got before the upgrade no longer work as `before` cursors.
+Its version 16 is `token_systems`, which does for each tenant what version 11 does above, for
+the types that the tenant has a resource of. A shared parameter gets a pending row of the tenant's own
+until its backfill is done, as in version 11.

@@ -277,10 +277,19 @@ A history of a resource, of a type, or of the server comes in pages, newest firs
   packages, and `SearchParameter` resources you write, are added and backfilled in the
   background.
 - Chaining (`Observation?subject:Patient.name=ann`), reverse chaining (`_has`), `_include` and
-  `_revinclude`, and compartment search (`GET /Patient/123/Observation`) all work. When a reference
-  parameter can point at more than one type, name the target type in the chain.
+  `_revinclude`, and compartment search (`GET /Patient/123/Observation`) all work.
+- **A chain that names no type searches each type that its reference parameter can refer to.**
+  `Patient?general-practitioner.identifier=urn:x|abc` searches Practitioner, Organization and
+  PractitionerRole. A type that does not have the parameter after the point is left out:
+  `Observation?subject.name=ann` searches Patient and Location, because a Group and a Device have no
+  `name`. The search is a `400` when no type has it, and the message names the types. With SMART, the
+  token needs the scope to search each type that the chain searches. A type in the chain
+  (`subject:Patient.name`) makes the search smaller.
 - **One search has limits.** A search past a limit is a `400` that names the limit:
-  - A chain or `_has` has at most 4 links. `Observation?subject:Patient.organization.name=x` has 2.
+  - A chain or `_has` has at most 4 links. `Observation?subject:Patient.organization.name=x` has
+    2. A `_has` can lead to a chain or to another `_has`, and each counts.
+  - A chain leads to at most 2,000 types, counted once for each way there. Several links that can
+    each refer to any type need a type in the chain (`Task?focus.focus.focus.focus.status=…`).
   - A chain or `_has` cannot end at a control such as `_count`, `_sort`, or `_include`.
   - The search behind a chain or `_has` finds at most 10,000 resources. To stay below the limit,
     narrow that search with another parameter.
@@ -328,6 +337,31 @@ A history of a resource, of a type, or of the server comes in pages, newest firs
   `Slot?status=free,busy`, `HealthcareService?_id=a,b`. Write `\,` for a comma that is part of a
   value. A value lists at most 1000 alternatives. With `:not` and `:not-in`, a list leaves out
   every value in it, and `:missing` takes one value.
+- **A token that names a system and no code finds every element of that system.**
+  `Practitioner?identifier=http://example.org/licence|` finds each Practitioner with an identifier in
+  that system, whatever its value. It works for an `Identifier`, a `Coding`, a `CodeableConcept`
+  (any of its codings) and a `ContactPoint` (`Patient?telecom=phone|`). An element that has the
+  system and no code matches too. `:identifier` on a reference parameter takes the same form:
+  `Task?owner:identifier=http://example.org/staff|` finds the Tasks whose owner has an identifier in
+  that system. It mixes with other values in a comma list (`identifier=a|1,b|`), and
+  `identifier:not=b|` leaves out every resource that has an element of that system. The search reads
+  the index rows of the system, not every resource of the type, and so does any `:identifier` search.
+  Only the first part of a composite (`code-value-quantity=http://loinc.org|$gt5`) is checked against
+  each resource that the other parameters leave.
+- **A token that names a code and no system finds the elements with that code that have no system.**
+  `Practitioner?identifier=|abc` finds a Practitioner whose identifier is `abc` with no `system`. It
+  does not find one whose only `abc` is in a system, and `identifier=abc` finds both. It works for the
+  same elements as `[system]|`, with `:not`, in a comma list, and in the first part of a composite.
+  R4 requires the system of a `ContactPoint` that has a value (`cpt-2`), so `telecom=|[value]` finds
+  only one whose `_system` holds an extension in place of the system, such as a `data-absent-reason`.
+  `Task?owner:identifier=|u1` finds the Tasks whose owner has the identifier `u1` with no system, and
+  `owner:identifier=u1` finds it in any. A plain `code` element (`Patient.gender`) has the system of
+  its value set, though the resource does not write it, so `gender=|female` finds nothing: write
+  `gender=female`. The search reads the index rows of the code in any system and checks each resource.
+- An element that is there with an extension and no value, such as a `_birthDate` that holds only a
+  `data-absent-reason`, has no value to search. `birthdate:missing=true` finds it, as R4 says, and
+  no date does. In FHIRPath the element exists: `birthDate.exists()` is true, `birthDate.hasValue()`
+  is false, and a comparison with it is empty.
 - Giving a parameter twice is AND (`date=ge2026-01-01&date=lt2026-02-01`) in a query string, in the
   URL of a Bundle entry, and in Subscription criteria. Each occurrence is judged against the
   resource on its own. So a resource that repeats an element can satisfy both with different
@@ -396,9 +430,12 @@ A history of a resource, of a type, or of the server comes in pages, newest firs
   patients, as a search does. Resource types that are in no patient's compartment (a Practitioner,
   an Organization) are still included.
 - Under a patient-scoped token, the search behind a chain or `_has` finds only the resources in
-  that patient's compartment. Types that are in no patient's compartment are searched in full.
+  that patient's compartment. Types that are in no patient's compartment are searched in full, and
+  what they lead to in turn is again held to the patient.
 - A chain or `_has` that reaches a type the token may read only through a search
   (`patient/Patient.rs?active=true`) is a `403`. The search behind a chain cannot apply that scope.
+  The same holds for the search of a conditional create, update or delete, of a conditional
+  reference, and of a transaction entry. A query in a Questionnaire finds nothing there instead.
 - `_revinclude=*` is a `400`: name the parameter that points at the match. The escapes `\$` and
   `\|` in a search value are not interpreted.
 - An unknown search parameter is a `400`, not silently ignored.
@@ -1120,8 +1157,9 @@ it:
 
 **Who may write one.** A Subscription is sent everything its criteria match. So with SMART, the
 token that writes one, or opens its `$websocket`, must be allowed to search all of that without a
-query limit. That is the criteria's type and every type that its `_has` and chained parameters
-reach. A token limited to one patient may do neither.
+query limit. That is the criteria's type, the type of each `_has`, and every type that a chained
+parameter can refer to. A type that does not have the parameter now also counts, because a package
+installed later can add it. A token limited to one patient may do neither.
 
 **`rest-hook`.** Each notification is a `POST` to `channel.endpoint`. The body follows
 `channel.payload`, as R4 describes:
@@ -1283,12 +1321,12 @@ a restart drops them. The stored `status` and `error` are in the database and su
 **`websocket`.** `GET /{type}/{id}/$websocket` upgrades to a WebSocket, where `{id}` is the id of
 a Subscription with a `websocket` channel. For each matching create or update, the server sends the
 resource as a raw JSON text frame. There is no handshake (R4's `bind` and `bound` messages are not
-implemented). Frames from the client are ignored. The route does not check that `{id}` names a
-Subscription or that `{type}` is right. It keeps one socket for each id. A second connection for
-the same id replaces the first, which is closed. A notification made while no socket is connected
-is lost. When the server makes more notifications, it disconnects a client that is more than 1024
-notifications behind. Delivery does not wait for a slow client. `status` never changes for this
-channel, since there is no delivery to fail.
+implemented). Frames from the client are ignored. The route is a `404` unless `{type}` is
+`Subscription` and `{id}` names one. With SMART it is a `403` unless the token may search all that
+the criteria reach, as for a token that writes a Subscription. One Subscription can have several
+sockets. A notification made while no socket is connected is lost. When the server makes more
+notifications, it disconnects a client that is more than 1024 notifications behind. Delivery does not
+wait for a slow client. `status` never changes for this channel, since there is no delivery to fail.
 
 R5 topic-based Subscriptions (`SubscriptionTopic`) are not supported.
 
