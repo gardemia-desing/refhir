@@ -872,6 +872,7 @@ async fn the_server_assigns_ids_and_put_to_a_new_id_is_off_by_default() {
     for resource in metadata.body["rest"][0]["resource"].as_array().unwrap() {
         assert_eq!(resource["updateCreate"], false);
         assert_eq!(resource["conditionalCreate"], true);
+        assert_eq!(resource["conditionalRead"], "not-match");
     }
 }
 
@@ -900,6 +901,415 @@ async fn put_to_a_new_id_creates_it_when_the_deployment_allows() {
     )
     .await;
     assert_eq!(missing.status, StatusCode::PRECONDITION_FAILED);
+}
+
+fn named(id: &str, family: &str) -> Value {
+    let mut resource = patient(id);
+    resource["name"] = json!([{"family": family}]);
+    resource
+}
+
+/// `Patient/[id]` as `version family`, or the status of a read that finds none.
+async fn stored(app: &axum::Router, id: &str) -> String {
+    let read = send(app, "GET", &format!("/Patient/{id}"), None, None).await;
+    if read.status != StatusCode::OK {
+        return read.status.as_u16().to_string();
+    }
+    let version = read.body["meta"]["versionId"].as_str().unwrap();
+    let family = read.body["name"][0]["family"].as_str().unwrap();
+    format!("{version} {family}")
+}
+
+/// `If-None-Match` on a write (RFC 9110, section 13.1.2): `*` is for a client that names the id of
+/// a new resource and must not write over one that is there, which may be someone else's. An
+/// `If-Match` that cannot be read, or that is on a write to what a search finds, is held to as well,
+/// and so is the `If-None-Exist` of a create.
+#[tokio::test]
+async fn if_none_match_keeps_a_write_from_what_is_there() {
+    let (db, catalog, store) = memory();
+    let app = app(db, catalog, store);
+    let write =
+        |method: &'static str, uri: &'static str, body: Value, headers: &[(&str, &[u8])]| {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/fhir+json");
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            let request = request.body(Body::from(body.to_string())).unwrap();
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status().as_u16();
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                (status, body)
+            }
+        };
+    let any: &[(&str, &[u8])] = &[("if-none-match", b"*")];
+
+    let (status, body) = write("PUT", "/Patient/x", named("x", "Ann"), any).await;
+    assert_eq!(status, 201, "{body}");
+    let first = stored(&app, "x").await;
+    let (version, _) = first.split_once(' ').unwrap();
+    let current = format!("W/\"{version}\"");
+
+    // Each is refused and writes nothing.
+    let patch = json!([{"op": "replace", "path": "/active", "value": false}]);
+    let changed = named("x", "Changed");
+    let mut without_id = changed.clone();
+    without_id.as_object_mut().unwrap().remove("id");
+    let listed = format!("W/\"999\", {current}");
+    let none = "if-none-match";
+    let stale: &[(&str, &[u8])] = &[("if-match", b"W/\"999\"")];
+    for (name, method, uri, body, headers, expected) in [
+        ("PUT", "PUT", "/Patient/x", &changed, any, 412),
+        ("DELETE", "DELETE", "/Patient/x", &Value::Null, any, 412),
+        ("PATCH", "PATCH", "/Patient/x", &patch, any, 412),
+        (
+            "the version it is at",
+            "PUT",
+            "/Patient/x",
+            &changed,
+            &[(none, current.as_bytes())],
+            412,
+        ),
+        (
+            "a list with it",
+            "PUT",
+            "/Patient/x",
+            &changed,
+            &[(none, listed.as_bytes())],
+            412,
+        ),
+        (
+            "the header twice",
+            "PUT",
+            "/Patient/x",
+            &changed,
+            &[(none, b"W/\"999\""), (none, current.as_bytes())],
+            412,
+        ),
+        (
+            "with If-Match",
+            "PUT",
+            "/Patient/x",
+            &changed,
+            &[(none, b"*"), ("if-match", current.as_bytes())],
+            400,
+        ),
+        (
+            "not an ETag",
+            "PUT",
+            "/Patient/x",
+            &changed,
+            &[(none, b"nothing")],
+            400,
+        ),
+        (
+            "not ASCII",
+            "PUT",
+            "/Patient/x",
+            &changed,
+            &[(none, b"\xff")],
+            400,
+        ),
+        (
+            "PUT, an If-Match that is not ASCII",
+            "PUT",
+            "/Patient/x",
+            &changed,
+            &[("if-match", b"W/\"1\xff\"")],
+            400,
+        ),
+        (
+            "PATCH, an If-Match that is not ASCII",
+            "PATCH",
+            "/Patient/x",
+            &patch,
+            &[("if-match", b"W/\"1\xff\"")],
+            400,
+        ),
+        (
+            "DELETE, an If-Match that is not ASCII",
+            "DELETE",
+            "/Patient/x",
+            &Value::Null,
+            &[("if-match", b"W/\"1\xff\"")],
+            400,
+        ),
+        (
+            "a conditional update",
+            "PUT",
+            "/Patient?name=Ann",
+            &changed,
+            any,
+            400,
+        ),
+        (
+            "a conditional delete",
+            "DELETE",
+            "/Patient?name=Ann",
+            &Value::Null,
+            any,
+            400,
+        ),
+        (
+            "a conditional update, a stale If-Match",
+            "PUT",
+            "/Patient?name=Ann",
+            &changed,
+            stale,
+            412,
+        ),
+        (
+            "a conditional delete, a stale If-Match",
+            "DELETE",
+            "/Patient?name=Ann",
+            &Value::Null,
+            stale,
+            412,
+        ),
+        (
+            "a conditional update that finds none, with If-Match",
+            "PUT",
+            "/Patient?name=Nobody",
+            &without_id,
+            &[("if-match", current.as_bytes())],
+            412,
+        ),
+        (
+            "a conditional delete that finds none, with If-Match",
+            "DELETE",
+            "/Patient?name=Nobody",
+            &Value::Null,
+            &[("if-match", current.as_bytes())],
+            412,
+        ),
+        (
+            "a conditional update that finds none, an If-Match that is not an ETag",
+            "PUT",
+            "/Patient?name=Nobody",
+            &without_id,
+            &[("if-match", b"nothing")],
+            400,
+        ),
+        (
+            "a conditional update, an If-Match that is not ASCII",
+            "PUT",
+            "/Patient?name=Ann",
+            &changed,
+            &[("if-match", b"W/\"1\xff\"")],
+            400,
+        ),
+        (
+            "a conditional delete, an If-Match that is not ASCII",
+            "DELETE",
+            "/Patient?name=Ann",
+            &Value::Null,
+            &[("if-match", b"W/\"1\xff\"")],
+            400,
+        ),
+        (
+            "a create, an If-None-Exist that is not ASCII",
+            "POST",
+            "/Patient",
+            &without_id,
+            &[("if-none-exist", "name=Ann\u{e9}".as_bytes())],
+            400,
+        ),
+        (
+            "a create, an If-None-Exist that is not UTF-8 once decoded",
+            "POST",
+            "/Patient",
+            &without_id,
+            &[("if-none-exist", b"name=Ann%E9")],
+            400,
+        ),
+        (
+            "a create, an If-None-Exist with no search in it",
+            "POST",
+            "/Patient",
+            &without_id,
+            &[("if-none-exist", b" ")],
+            400,
+        ),
+    ] {
+        let (status, answer) = write(method, uri, body.clone(), headers).await;
+        assert_eq!(status, expected, "{name}: {answer}");
+        assert_eq!(answer["resourceType"], "OperationOutcome", "{name}");
+        let code = if expected == 412 {
+            "conflict"
+        } else {
+            "invalid"
+        };
+        assert_eq!(answer["issue"][0]["code"], code, "{name}: {answer}");
+        assert_eq!(stored(&app, "x").await, first, "{name}");
+        let all = send(&app, "GET", "/Patient", None, None).await;
+        assert_eq!(all.body["total"], 1, "{name}: {}", all.body);
+    }
+
+    // A transaction with such an entry writes none of its entries; a batch, all the others.
+    let bundle = |kind: &str| {
+        json!({"resourceType": "Bundle", "type": kind, "entry": [
+            {"request": {"method": "PUT", "url": "Patient/y", "ifNoneMatch": "*"},
+             "resource": named("y", "Other")},
+            {"request": {"method": "PUT", "url": "Patient/x", "ifNoneMatch": "*"},
+             "resource": named("x", "Changed")}
+        ]})
+    };
+    let (status, answer) = write("POST", "/", bundle("transaction"), &[]).await;
+    assert_eq!(status, 412, "{answer}");
+    assert_eq!(answer["issue"][0]["code"], "conflict", "{answer}");
+    assert_eq!(stored(&app, "y").await, "404");
+    let (status, answer) = write("POST", "/", bundle("batch"), &[]).await;
+    assert_eq!(status, 200, "{answer}");
+    let entries = &answer["entry"];
+    assert_eq!(entries[0]["response"]["status"], "201 Created");
+    let refused = &entries[1]["response"];
+    assert_eq!(refused["status"], "412 Precondition Failed", "{answer}");
+    assert_eq!(refused["outcome"]["issue"][0]["code"], "conflict");
+    assert!(stored(&app, "y").await.ends_with("Other"));
+    assert_eq!(stored(&app, "x").await, first);
+    let both = json!({"ifMatch": current, "ifNoneMatch": "*"});
+    let not_a_string = json!({"ifMatch": 3});
+    let no_condition = json!({"ifNoneExist": 3});
+    let no_search = json!({"ifNoneExist": ""});
+    for kind in ["transaction", "batch"] {
+        for (method, url, given) in [
+            ("PUT", "Patient/x", &both),
+            ("PUT", "Patient/x", &not_a_string),
+            ("PUT", "Patient?name=Ann", &both),
+            ("PUT", "Patient?name=Ann", &not_a_string),
+            ("POST", "Patient", &no_condition),
+            ("POST", "Patient", &no_search),
+        ] {
+            let mut request = json!({"method": method, "url": url});
+            let given = given.as_object().unwrap();
+            request.as_object_mut().unwrap().extend(given.clone());
+            let entry = json!({"request": request, "resource": named("x", "Changed")});
+            let one = json!({"resourceType": "Bundle", "type": kind, "entry": [entry]});
+            let (status, answer) = write("POST", "/", one, &[]).await;
+            let status = answer["entry"][0]["response"]["status"]
+                .as_str()
+                .map_or(status.to_string(), str::to_string);
+            assert!(
+                status.starts_with("400"),
+                "{kind} {url} {given:?}: {answer}"
+            );
+            assert_eq!(stored(&app, "x").await, first, "{kind} {url}");
+            let all = send(&app, "GET", "/Patient", None, None).await;
+            assert_eq!(all.body["total"], 2, "{kind} {url}: {}", all.body);
+        }
+    }
+
+    // A version it is not at does not stop the write, and neither does one that was deleted.
+    let (status, body) = write(
+        "PUT",
+        "/Patient/x",
+        named("x", "Bee"),
+        &[(none, b"W/\"999\"")],
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    // Nor does an If-Match with the version of what a search finds.
+    for (method, uri, body, expected) in [
+        ("PUT", "/Patient?name=Bee", named("x", "Dee"), 200),
+        ("DELETE", "/Patient?name=Dee", Value::Null, 204),
+    ] {
+        let found = stored(&app, "x").await;
+        let tag = format!("W/\"{}\"", found.split_once(' ').unwrap().0);
+        let (status, answer) = write(method, uri, body, &[("if-match", tag.as_bytes())]).await;
+        assert_eq!(status, expected, "{method}: {answer}");
+        assert_ne!(stored(&app, "x").await, found, "{method}");
+    }
+    let (status, body) = write("PUT", "/Patient/x", named("x", "Cee"), any).await;
+    assert_eq!(status, 201, "{body}");
+    assert!(stored(&app, "x").await.ends_with("Cee"));
+
+    // A create finds a name with an accent, percent-encoded in the header and as it is in a Bundle.
+    let (status, body) = write("PUT", "/Patient/z", named("z", "Zo\u{eb}"), any).await;
+    assert_eq!(status, 201, "{body}");
+    let again = named("again", "Zo\u{eb}");
+    let (status, body) = write(
+        "POST",
+        "/Patient",
+        again.clone(),
+        &[("if-none-exist", b"name=Zo%C3%AB")],
+    )
+    .await;
+    assert_eq!((status, &body["id"]), (200, &json!("z")), "{body}");
+    for kind in ["transaction", "batch"] {
+        let one = json!({"resourceType": "Bundle", "type": kind, "entry": [{
+            "request": {"method": "POST", "url": "Patient", "ifNoneExist": "name=Zo\u{eb}"},
+            "resource": again
+        }]});
+        let (status, answer) = write("POST", "/", one, &[]).await;
+        assert_eq!(status, 200, "{kind}: {answer}");
+        assert_eq!(
+            answer["entry"][0]["resource"]["id"], "z",
+            "{kind}: {answer}"
+        );
+    }
+}
+
+/// A conditional update or delete searches for the value the client sent. One that is searched for
+/// as something else finds nobody, and the update makes a second resource.
+#[tokio::test]
+async fn a_conditional_write_finds_a_value_with_characters_that_are_encoded() {
+    let (db, catalog, store) = memory();
+    let app = app(db, catalog, store);
+    let mut answers = Vec::new();
+    for (id, value, sent) in [
+        ("plus", "+2348012345678", "%2B2348012345678"),
+        ("ampersand", "a&b=c", "a%26b%3Dc"),
+        ("percent", "5%2B", "5%252B"),
+    ] {
+        let mut resource = patient(id);
+        resource["identifier"] = json!([{"system": "http://example.org", "value": value}]);
+        let uri = format!("/Patient/{id}");
+        let made = send(&app, "PUT", &uri, Some(resource.clone()), None).await;
+        assert_eq!(made.status, StatusCode::CREATED, "{id}: {}", made.body);
+        resource.as_object_mut().unwrap().remove("id");
+        let search = format!("/Patient?identifier=http://example.org%7C{sent}");
+        let updated = send(&app, "PUT", &search, Some(resource), None).await;
+        let deleted = send(&app, "DELETE", &search, None, None).await;
+        let found = updated.body["id"] == id;
+        answers.push((id, updated.status.as_u16(), found, deleted.status.as_u16()));
+    }
+    let every = ["plus", "ampersand", "percent"].map(|id| (id, 200, true, 204));
+    assert_eq!(answers, every);
+}
+
+/// R4's conditional read: `304` and no body for a version the caller has.
+#[tokio::test]
+async fn a_read_with_if_none_match_answers_304_for_the_version_the_caller_has() {
+    let (db, catalog, store) = memory();
+    let app = app(db, catalog, store);
+    put(&app, patient("p1")).await;
+    for (uri, tag, expected) in [
+        ("/Patient/p1", "W/\"1\"", 304),
+        ("/Patient/p1", "\"other\", W/\"1\"", 304),
+        ("/Patient/p1", "*", 304),
+        ("/Patient/p1/_history/1", "W/\"1\"", 304),
+        ("/Patient/p1", "W/\"999\"", 200),
+        ("/Patient/p1", "not-a-version", 200),
+        ("/Patient/missing", "*", 404),
+    ] {
+        let request = Request::builder()
+            .uri(uri)
+            .header("if-none-match", tag)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status().as_u16(), expected, "{uri} {tag}");
+        if expected != 404 {
+            assert_eq!(response.headers()["etag"], "W/\"1\"", "{uri} {tag}");
+        }
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.is_empty(), expected == 304, "{uri} {tag}");
+    }
 }
 
 #[tokio::test]
@@ -7910,6 +8320,164 @@ mod cluster {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// The primary judges an `If-None-Match`, on what is there when it commits: a replica's snapshot
+    /// may have missed a resource that was made, or still have one that was deleted. The same goes for
+    /// an `If-Match` on a write to what a search finds.
+    #[tokio::test]
+    async fn a_replica_leaves_if_none_match_to_the_primary() {
+        let cluster = pair(|_| {}).await;
+        for catalog in [&cluster.primary_catalog, &cluster.replica_catalog] {
+            catalog.write().unwrap().set_update_create(true);
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sync = format!("ws://{}/sync", listener.local_addr().unwrap());
+        let served = cluster.replica_app.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, served).await.unwrap();
+        });
+        let on_primary = |path: &str, id: &str| {
+            let loaded = cluster.primary_catalog.read().unwrap();
+            refhir_fhir::run(&cluster.primary_db, &loaded, path, &json!({"id": id}))
+                .map(|result| result.value["name"][0]["family"].clone())
+        };
+        let bundle = |kind: &str, ids: &[&str]| {
+            let entries: Vec<Value> = ids
+                .iter()
+                .map(|id| {
+                    json!({
+                        "request": {"method": "PUT", "url": format!("Patient/{id}"), "ifNoneMatch": "*"},
+                        "resource": named(id, "Changed")
+                    })
+                })
+                .collect();
+            json!({"resourceType": "Bundle", "type": kind, "entry": entries})
+        };
+        let replica = &cluster.replica_app;
+        let any = [("if-none-match", "*")];
+
+        // The replica has not seen p1 yet.
+        create_on_primary(&cluster, "p1");
+        let body = Some(named("p1", "Changed"));
+        let refused = call(replica, "PUT", "/Patient/p1", body, &any).await;
+        assert_eq!(refused.status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(refused.body["issue"][0]["code"], "conflict");
+        assert_eq!(header(&refused, "x-refhir-role"), "primary");
+        // Two headers reach the primary as the one list they are.
+        let body = Some(named("p1", "Changed"));
+        let current = on_primary_version(&cluster, "p1");
+        let twice = [
+            ("if-none-match", current.as_str()),
+            ("if-none-match", "W/\"999\""),
+        ];
+        let refused = call(replica, "PUT", "/Patient/p1", body, &twice).await;
+        assert_eq!(refused.status, StatusCode::PRECONDITION_FAILED);
+        let stale = [("if-match", "W/\"999\"")];
+        for (method, body) in [("PUT", Some(named("p1", "Changed"))), ("DELETE", None)] {
+            let refused = call(replica, method, "/Patient?_id=p1", body, &stale).await;
+            assert_eq!(refused.status, StatusCode::PRECONDITION_FAILED, "{method}");
+            assert_eq!(header(&refused, "x-refhir-role"), "primary", "{method}");
+        }
+        // A condition that cannot be sent on is refused, not left out.
+        let nobody = r#"[{"udfPath": "Patient/search", "args": {"name": "José"}}]"#;
+        for (method, uri, name, value) in [
+            ("PUT", "/Patient/p1", "if-none-match", b"\xff".as_slice()),
+            ("PUT", "/Patient/p1", "if-match", b"W/\"1\xff\""),
+            ("POST", "/Patient", "if-none-exist", b"name=Ann\xff"),
+            (
+                "PUT",
+                "/Patient/p1",
+                crate::ASSUMPTIONS_HEADER,
+                nobody.as_bytes(),
+            ),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/fhir+json")
+                .header(name, value)
+                .body(Body::from(named("p1", "Changed").to_string()))
+                .unwrap();
+            let refused = replica.clone().oneshot(request).await.unwrap();
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{name}");
+            assert_eq!(on_primary("Patient/read", "p1").unwrap(), "Ann", "{name}");
+        }
+
+        let transaction = bundle("transaction", &["p2", "p1"]);
+        let refused = call(replica, "POST", "/", Some(transaction.clone()), &[]).await;
+        assert_eq!(refused.status, StatusCode::PRECONDITION_FAILED);
+        let batch = bundle("batch", &["p3", "p1"]);
+        let answered = call(replica, "POST", "/", Some(batch), &[]).await;
+        assert_eq!(answered.status, StatusCode::OK);
+        let entries = &answered.body["entry"];
+        assert_eq!(entries[0]["response"]["status"], "201 Created");
+        assert_eq!(entries[1]["response"]["status"], "412 Precondition Failed");
+
+        let update = json!({"id": "p1", "resource": named("p1", "Changed"), "ifNoneMatch": "*"});
+        for (path, args) in [
+            ("Patient/update", update),
+            ("Bundle/transaction", json!({"resource": transaction})),
+        ] {
+            let refused = sync_mutation(&sync, path, args).await;
+            assert_eq!(refused["success"], false, "{path}: {refused}");
+            assert_eq!(refused["result"]["issue"][0]["code"], "conflict", "{path}");
+        }
+        let batch = json!({"resource": bundle("batch", &["p4", "p1"])});
+        let answered = sync_mutation(&sync, "Bundle/batch", batch).await;
+        let entries = &answered["result"]["entry"];
+        assert_eq!(entries[0]["response"]["status"], "201 Created");
+        assert_eq!(entries[1]["response"]["status"], "412 Precondition Failed");
+
+        assert_eq!(on_primary("Patient/read", "p1").unwrap(), "Ann");
+        assert!(on_primary("Patient/read", "p2").is_err());
+
+        // The replica still has p1, which the primary has deleted since.
+        let db = cluster.replica_db.clone();
+        tokio::task::spawn_blocking(move || db.refresh().unwrap())
+            .await
+            .unwrap();
+        on_primary("Patient/delete", "p1").unwrap();
+        let seen = call(replica, "GET", "/Patient/p1", None, &[]).await;
+        assert_eq!(seen.status, StatusCode::OK);
+        let transaction = bundle("transaction", &["p1"]);
+        let made = call(replica, "POST", "/", Some(transaction), &[]).await;
+        assert_eq!(made.status, StatusCode::OK, "{}", made.body);
+        assert_eq!(on_primary("Patient/read", "p1").unwrap(), "Changed");
+
+        // It is at another version there than the one the replica would find.
+        let current = on_primary_version(&cluster, "p1");
+        let body = Some(named("p1", "Again"));
+        let held = [("if-match", current.as_str())];
+        let changed = call(replica, "PUT", "/Patient?_id=p1", body, &held).await;
+        assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+        let path = "Patient/conditional-delete";
+        let refused =
+            sync_mutation(&sync, path, json!({"query": "_id=p1", "ifMatch": current})).await;
+        assert_eq!(refused["success"], false, "{refused}");
+        assert_eq!(refused["result"]["issue"][0]["code"], "conflict");
+        assert_eq!(on_primary("Patient/read", "p1").unwrap(), "Again");
+        let current = on_primary_version(&cluster, "p1");
+        let deleted =
+            sync_mutation(&sync, path, json!({"query": "_id=p1", "ifMatch": current})).await;
+        assert_eq!(deleted["success"], true, "{deleted}");
+        assert!(on_primary("Patient/read", "p1").is_err());
+    }
+
+    /// The `ETag` of `Patient/[id]` as the primary has it.
+    fn on_primary_version(cluster: &Pair, id: &str) -> String {
+        let loaded = cluster.primary_catalog.read().unwrap();
+        let read = refhir_fhir::run(
+            &cluster.primary_db,
+            &loaded,
+            "Patient/read",
+            &json!({"id": id}),
+        )
+        .unwrap();
+        format!(
+            "W/\"{}\"",
+            read.value["meta"]["versionId"].as_str().unwrap()
+        )
     }
 
     #[tokio::test]

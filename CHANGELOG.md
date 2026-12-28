@@ -12,6 +12,10 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Added
 
+- **A read answers `304` for a version the client has.** `GET [type]/[id]`, or a version of it, with
+  an `If-None-Match` that names its version (or `*`) answers `304 Not Modified` with the `ETag` and
+  no body, as FHIR R4's conditional read. `/metadata` says `conditionalRead: not-match`. See
+  [Create only where nothing is](docs/fhir-api.md#create-only-where-nothing-is-if-none-match).
 - **A gateway can say what a connection or a request may do.** `X-Refhir-Access` on the `/sync`
   upgrade names the SMART scopes the connection is held to for as long as it is open:
   `system/*.rs` lets it read and refuses every write, entries of `Bundle/batch` and
@@ -276,6 +280,50 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Fixed
 
+- **A write with `If-None-Match: *` does not replace a resource that is there.** The header, and a
+  Bundle entry's `request.ifNoneMatch`, were ignored, so a client that asked to create a resource
+  only if nothing had its id wrote over the one that did. Now such a `PUT` answers `412` and writes
+  nothing. In a `transaction` that fails the whole Bundle, and in a `batch` only that entry. A new
+  id, or a deleted one, is created. Of two requests at once for one new id, one gets `201` and the
+  other `412`. An ETag refuses the write when the resource is at that version. `PATCH`, `DELETE`, and
+  `/sync` take it too (`ifNoneMatch`). A value that cannot be read, one sent with `If-Match`, and one
+  on a conditional update or delete are a `400`. See
+  [Create only where nothing is](docs/fhir-api.md#create-only-where-nothing-is-if-none-match).
+- **A replica sends a REST batch that writes to the primary.** It ran the batch itself, and each entry
+  that writes failed with `500` inside a `200`. `/sync` already sent it on. A replica also leaves an
+  `If-Match` in a Bundle or over `/sync` to the primary, and does not judge it on a snapshot that
+  can be behind.
+- **An `If-Match` that cannot be read refuses the write.** One that is not ASCII, and an `ifMatch`
+  that is not a string in a Bundle or over `/sync`, were ignored, so the write went ahead at any
+  version. Now it is a `400`, and nothing is written.
+- **A conditional update or delete with `If-Match` changes only the version it names.** On
+  `PUT [type]?...` and `DELETE [type]?...`, the header, a Bundle entry's `request.ifMatch`, and the
+  `ifMatch` of a `/sync` mutation were ignored, so the write changed what the search found at any
+  version. Now it answers `412` and writes nothing when that resource is at another version. A search
+  that finds none is a `412` as well: an update with `If-Match` creates nothing, and a delete with it
+  is no longer a `404`. See [Interactions](docs/fhir-api.md#interactions).
+- **A create with an `If-None-Exist` that cannot be read is refused.** A header that is not ASCII, and
+  an `ifNoneExist` that is not a string in a `transaction`, were ignored, so the create made a second
+  resource. Now it is a `400`, and nothing is written. So is a conditional create, update or delete
+  with no search in it: it matched every resource of the type, so when there was only one, the create
+  answered with it, the update changed it, and the delete deleted it. See
+  [Interactions](docs/fhir-api.md#interactions).
+- **A conditional write finds a name with an accent.** The search of a conditional create, update or
+  delete, and of a `GET` entry in a `batch`, was not read as UTF-8, so `name=Zo%C3%AB` found nobody,
+  and a create or an update made a second resource.
+- **A conditional update or delete searches for the value that was sent.** The search of
+  `PUT [type]?...` and `DELETE [type]?...` was decoded twice, so a phone number sent as `%2B234...`
+  was searched with a space for its `+` and found nobody, and the update made a second resource. An
+  `&` in a value (`%26`) cut the search in two.
+- **A token in the URL of a conditional update or delete is not kept in the audit trail.** With
+  `?access_token=...`, `PUT [type]?...` and `DELETE [type]?...` took the token for a part of the
+  search: they answered `400`, and the audit trail kept the token with the rest of the search. Now
+  the token is left out of the search, as it is for a `GET`, and the write is made. Tokens kept by
+  such requests before are still in the trail until its rows are deleted: revoke any that can still
+  be used.
+- **A replica refuses an `X-Refhir-Assumptions` header that is not ASCII.** It sent the write to the
+  primary without the header, and the primary wrote it with nothing checked. Now the replica answers
+  `400`, as the primary does.
 - **A token's limits hold over `/sync` whatever the arguments are.** A message whose `args` were not
   an object, such as `[]` or `null`, ran without the token's scopes. `{Type}/history` then answered
   with every resource of the type to a token that may read only some of them, by a scope with a

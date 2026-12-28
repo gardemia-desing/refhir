@@ -378,6 +378,39 @@ const WRITES: [&str; 7] = [
     "conditional-delete",
 ];
 
+/// Whether a replica hands this write to the primary without running it. What its snapshot says of
+/// a resource can be out of date, so it does not judge an `ifMatch` or an `ifNoneMatch`: only the
+/// process that commits can. A batch has no commit of its own to be refused: each entry fails by
+/// itself, so a replica would answer its refusals one entry at a time inside a success.
+pub(crate) fn left_to_primary(path: &str, args: &Value) -> bool {
+    let conditional = |given: &Value| {
+        ["ifMatch", "ifNoneMatch"]
+            .iter()
+            .any(|name| given.get(name).is_some_and(|value| !value.is_null()))
+    };
+    let bundle = args.get("resource").unwrap_or(args);
+    let mut writes = bundle
+        .get("entry")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.get("request").unwrap_or(&Value::Null))
+        .filter(|request| {
+            request
+                .get("method")
+                .and_then(Value::as_str)
+                .is_none_or(|method| !method.eq_ignore_ascii_case("GET"))
+        });
+    match path {
+        "Bundle/batch" => writes.next().is_some(),
+        "Bundle/transaction" => writes.any(conditional),
+        _ => {
+            let op = path.split_once('/').map_or("", |(_, op)| op);
+            WRITES.contains(&op) && conditional(args)
+        }
+    }
+}
+
 /// The status the operation set so far, left in place for the route.
 fn take_peek_status() -> u16 {
     STATUS.get()
@@ -563,7 +596,7 @@ fn dispatch_inner(
                 model,
                 &id_arg(args)?,
                 resource,
-                args.get("ifMatch").and_then(|value| value.as_str()),
+                &ops::Preconditions::of(args)?,
             )?;
             if status == 201 {
                 set_status(201);
@@ -575,10 +608,11 @@ fn dispatch_inner(
             catalog,
             model,
             &id_arg(args)?,
-            args.get("ifMatch").and_then(|value| value.as_str()),
+            &ops::Preconditions::of(args)?,
         ),
         "patch" => {
             catalog.deny_response_read(type_name)?;
+            let when = ops::Preconditions::of(args)?;
             let id = id_arg(args)?;
             let patch = args
                 .get("patch")
@@ -597,14 +631,7 @@ fn dispatch_inner(
                 context_within_scopes(tx, catalog, scopes, &resource, "update")?;
             }
             let resource = crate::sdc::prepare_store(tx, catalog, args, resource)?;
-            ops::update(
-                tx,
-                catalog,
-                model,
-                &id,
-                resource,
-                args.get("ifMatch").and_then(|value| value.as_str()),
-            )
+            ops::update(tx, catalog, model, &id, resource, &when)
         }
         "conditional-create" => {
             let resource = crate::sdc::prepare_store(tx, catalog, args, resource_arg(args)?)?;
@@ -623,6 +650,7 @@ fn dispatch_inner(
             Ok(value)
         }
         "conditional-update" => {
+            let when = ops::Preconditions::by_search(args)?;
             let resource = crate::sdc::prepare_store(tx, catalog, args, resource_arg(args)?)?;
             let limits = caller_limits(args, &reach);
             let (value, status) = ops::conditional_update_limited(
@@ -633,20 +661,25 @@ fn dispatch_inner(
                 args.get("query")
                     .and_then(|value| value.as_str())
                     .unwrap_or(""),
+                &when,
                 &limits,
             )?;
             set_status(status);
             Ok(value)
         }
-        "conditional-delete" => ops::conditional_delete_limited(
-            tx,
-            catalog,
-            model,
-            args.get("query")
-                .and_then(|value| value.as_str())
-                .unwrap_or(""),
-            &caller_limits(args, &reach),
-        ),
+        "conditional-delete" => {
+            let when = ops::Preconditions::by_search(args)?;
+            ops::conditional_delete_limited(
+                tx,
+                catalog,
+                model,
+                args.get("query")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or(""),
+                &when,
+                &caller_limits(args, &reach),
+            )
+        }
         "vread" => {
             catalog.deny_response_read(type_name)?;
             let version = args

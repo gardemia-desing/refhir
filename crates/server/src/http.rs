@@ -814,15 +814,7 @@ async fn execute_write(
             "X-Refhir-Assumptions is sent once, with every assumption in its array".into(),
         )));
     }
-    // A replica hands a write it cannot commit to the primary with its headers, and a header that
-    // is not ASCII cannot be sent on. Taken here, it would reach the primary without its
-    // assumptions and commit unchecked; refused here, it is refused wherever it lands.
-    if value.to_str().is_err() {
-        return Err(RunError::Fhir(FhirError::Invalid(
-            "X-Refhir-Assumptions must be ASCII: write other characters as JSON escapes, such as \\u00e9"
-                .into(),
-        )));
-    }
+    assumptions_are_ascii(headers)?;
     let assumptions: Value = serde_json::from_slice(value.as_bytes()).map_err(|err| {
         RunError::Fhir(FhirError::Invalid(format!(
             "X-Refhir-Assumptions must be a JSON array: {err}"
@@ -841,6 +833,20 @@ async fn execute_write(
         app.config.max_assumptions,
     )
     .await
+}
+
+/// Refuses an [`ASSUMPTIONS_HEADER`] that is not ASCII. A replica hands a write to the primary with
+/// its headers, and such a header cannot be sent on: the write would reach the primary without its
+/// assumptions and commit unchecked. Refused by every process, it is refused wherever it lands.
+pub(crate) fn assumptions_are_ascii(headers: &HeaderMap) -> Result<(), RunError> {
+    let mut values = headers.get_all(ASSUMPTIONS_HEADER).iter();
+    if values.all(|value| value.to_str().is_ok()) {
+        return Ok(());
+    }
+    Err(RunError::Fhir(FhirError::Invalid(
+        "X-Refhir-Assumptions must be ASCII: write other characters as JSON escapes, such as \\u00e9"
+            .into(),
+    )))
 }
 
 /// The operation at `path`, as the engine answers it.
@@ -1673,10 +1679,11 @@ async fn create(
         Err(response) => return response,
     };
     let raw = raw.then_some(&body);
-    let if_none_exist = headers
-        .get("if-none-exist")
-        .and_then(|value| value.to_str().ok());
-    let (path, mut args) = if let Some(query) = if_none_exist {
+    let condition = match if_none_exist(&headers) {
+        Ok(condition) => condition,
+        Err(err) => return error_response(err),
+    };
+    let (path, mut args) = if let Some(query) = condition {
         (
             format!("{resource_type}/conditional-create"),
             json!({"resource": resource, "ifNoneExist": query}),
@@ -2151,7 +2158,7 @@ async fn read(
     if let Some(objects) = &app.config.objects {
         if wants_binary_content(&resource_type, &headers, &params) {
             let path = format!("{resource_type}/read");
-            return binary_file(&app, objects, &path, json!({"id": id})).await;
+            return binary_file(&app, objects, &path, json!({"id": id}), &headers).await;
         }
     }
     match execute(
@@ -2163,6 +2170,7 @@ async fn read(
     )
     .await
     {
+        Ok(result) if caller_has(&headers, &result.value) => not_modified(&result.value),
         Ok(result) if wants_binary_content(&resource_type, &headers, &params) => {
             binary_content(result.value)
         }
@@ -2174,6 +2182,99 @@ async fn read(
         ),
         Err(err) => error_response(err),
     }
+}
+
+/// Whether the `If-None-Match` of a read names the version of `resource` it found, or any (`*`).
+/// The read has run, so whoever may not read the resource is refused before this. A tag that is
+/// not a version of this server's is one the resource does not have, and the read is answered.
+fn caller_has(headers: &HeaderMap, resource: &Value) -> bool {
+    let Some(version) = resource.pointer("/meta/versionId").and_then(Value::as_str) else {
+        return false;
+    };
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|tags| tags.split(','))
+        .map(str::trim)
+        .any(|tag| {
+            let opaque = tag.strip_prefix("W/").unwrap_or(tag);
+            tag == "*" || opaque.trim_matches('"') == version
+        })
+}
+
+/// The answer to a conditional read of a version the caller has: `304`, its `ETag`, and no body.
+fn not_modified(resource: &Value) -> Response {
+    let mut response = StatusCode::NOT_MODIFIED.into_response();
+    if let Some(etag) = version_etag(resource) {
+        response.headers_mut().insert(header::ETAG, etag);
+    }
+    response
+}
+
+/// The `ETag` of a resource: its `meta.versionId`, as FHIR has it.
+fn version_etag(resource: &Value) -> Option<header::HeaderValue> {
+    let version = resource.pointer("/meta/versionId")?.as_str()?;
+    format!("W/\"{version}\"").parse().ok()
+}
+
+/// Puts the `If-Match` and `If-None-Match` of a request that writes on its arguments, where the
+/// engine checks them in the write's own transaction.
+fn stamp_preconditions(headers: &HeaderMap, args: &mut Value) -> Result<(), RunError> {
+    if let Some(tag) = if_match(headers)? {
+        args["ifMatch"] = json!(tag);
+    }
+    if let Some(tags) = none_match(headers)? {
+        args["ifNoneMatch"] = json!(tags);
+    }
+    Ok(())
+}
+
+/// The `If-Match` of a request that writes. One that cannot be read is refused, not left out:
+/// without it, the write would go over a version the client has not seen.
+pub(crate) fn if_match(headers: &HeaderMap) -> Result<Option<&str>, RunError> {
+    headers
+        .get(header::IF_MATCH)
+        .map(|value| value.to_str())
+        .transpose()
+        .map_err(|_| {
+            RunError::Fhir(FhirError::Invalid(
+                "invalid If-Match: it is the ETag of a version, such as W/\"3\"".into(),
+            ))
+        })
+}
+
+/// The `If-None-Exist` of a create. One that cannot be read is refused, not left out: without it,
+/// the create would make a second of what the client asked to have once. So is one sent twice, of
+/// which a replica would send the primary only the last.
+pub(crate) fn if_none_exist(headers: &HeaderMap) -> Result<Option<&str>, RunError> {
+    let mut values = headers.get_all("if-none-exist").iter();
+    let first = values.next().map(|value| value.to_str()).transpose();
+    match (first, values.next()) {
+        (Ok(query), None) => Ok(query),
+        _ => Err(RunError::Fhir(FhirError::Invalid(
+            "invalid If-None-Exist: it is sent once, and is a search with characters that are not \
+             ASCII percent-encoded, such as name=Zo%C3%AB"
+                .into(),
+        ))),
+    }
+}
+
+/// The `If-None-Match` of a request that writes, sent once or more (a list, RFC 9110 section 5.3).
+/// One that cannot be read is refused, not left out: without it, the write would go over what the
+/// client asked to have kept.
+pub(crate) fn none_match(headers: &HeaderMap) -> Result<Option<String>, RunError> {
+    let tags = headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .map(|value| value.to_str())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| {
+            RunError::Fhir(FhirError::Invalid(
+                "invalid If-None-Match: it is * or the ETags of versions, such as W/\"3\"".into(),
+            ))
+        })?;
+    Ok((!tags.is_empty()).then(|| tags.join(", ")))
 }
 
 async fn update(
@@ -2196,11 +2297,8 @@ async fn update(
     };
     let raw = raw.then_some(&body);
     let mut args = json!({"id": id, "resource": resource});
-    if let Some(tag) = headers
-        .get(header::IF_MATCH)
-        .and_then(|value| value.to_str().ok())
-    {
-        args["ifMatch"] = json!(tag);
+    if let Err(err) = stamp_preconditions(&headers, &mut args) {
+        return error_response(err);
     }
     stamp_sdc(&app, &headers, &mut args);
     let path = format!("{resource_type}/update");
@@ -2230,11 +2328,8 @@ async fn remove(
     uri: axum::http::Uri,
 ) -> Response {
     let mut args = json!({"id": id});
-    if let Some(tag) = headers
-        .get(header::IF_MATCH)
-        .and_then(|value| value.to_str().ok())
-    {
-        args["ifMatch"] = json!(tag);
+    if let Err(err) = stamp_preconditions(&headers, &mut args) {
+        return error_response(err);
     }
     match execute_write(
         &app,
@@ -2377,7 +2472,7 @@ async fn vread(
         if wants_binary_content(&resource_type, &headers, &params) {
             let path = format!("{resource_type}/vread");
             let args = json!({"id": id, "versionId": vid});
-            return binary_file(&app, objects, &path, args).await;
+            return binary_file(&app, objects, &path, args, &headers).await;
         }
     }
     match execute(
@@ -2389,6 +2484,7 @@ async fn vread(
     )
     .await
     {
+        Ok(result) if caller_has(&headers, &result.value) => not_modified(&result.value),
         Ok(result) if wants_binary_content(&resource_type, &headers, &params) => {
             binary_content(result.value)
         }
@@ -2446,10 +2542,20 @@ async fn system_history(
     run_read(&app, "system/history", Value::Object(query_object(params))).await
 }
 
+/// The search of a conditional update or delete, as it was sent: the engine decodes it. A token in
+/// the URL says who asks and is no part of it, and what is searched for is kept in the audit trail.
+fn conditional_search(uri: &axum::http::Uri) -> String {
+    uri.query()
+        .unwrap_or("")
+        .split('&')
+        .filter(|pair| pair.split('=').next() != Some("access_token"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 async fn conditional_update(
     State(app): State<AppState>,
     Path(resource_type): Path<String>,
-    Query(params): Query<Vec<(String, String)>>,
     headers: HeaderMap,
     uri: axum::http::Uri,
     body: Bytes,
@@ -2464,17 +2570,17 @@ async fn conditional_update(
         Ok(value) => value,
         Err(response) => return response,
     };
-    let query = search_object(params)
-        .iter()
-        .map(|(key, value)| format!("{key}={}", value.as_str().unwrap_or("")))
-        .collect::<Vec<_>>()
-        .join("&");
+    let query = conditional_search(&uri);
+    let mut args = json!({"resource": resource, "query": query});
+    if let Err(err) = stamp_preconditions(&headers, &mut args) {
+        return error_response(err);
+    }
     match execute_write(
         &app,
         &headers,
         uri.query(),
         &format!("{resource_type}/conditional-update"),
-        json!({"resource": resource, "query": query}),
+        args,
     )
     .await
     {
@@ -2493,21 +2599,20 @@ async fn conditional_update(
 async fn conditional_delete(
     State(app): State<AppState>,
     Path(resource_type): Path<String>,
-    Query(params): Query<Vec<(String, String)>>,
     headers: HeaderMap,
     uri: axum::http::Uri,
 ) -> Response {
-    let query = search_object(params)
-        .iter()
-        .map(|(key, value)| format!("{key}={}", value.as_str().unwrap_or("")))
-        .collect::<Vec<_>>()
-        .join("&");
+    let query = conditional_search(&uri);
+    let mut args = json!({"query": query});
+    if let Err(err) = stamp_preconditions(&headers, &mut args) {
+        return error_response(err);
+    }
     match execute_write(
         &app,
         &headers,
         uri.query(),
         &format!("{resource_type}/conditional-delete"),
-        json!({"query": query}),
+        args,
     )
     .await
     {
@@ -2528,11 +2633,8 @@ async fn patch_op(
         Err(response) => return response,
     };
     let mut args = json!({"id": id, "patch": patch});
-    if let Some(tag) = headers
-        .get(header::IF_MATCH)
-        .and_then(|value| value.to_str().ok())
-    {
-        args["ifMatch"] = json!(tag);
+    if let Err(err) = stamp_preconditions(&headers, &mut args) {
+        return error_response(err);
     }
     match execute_write(
         &app,
@@ -3684,6 +3786,7 @@ async fn binary_file(
     objects: &Arc<refhir_fhir::Objects>,
     path: &str,
     args: Value,
+    headers: &HeaderMap,
 ) -> Response {
     let read = execute_reading(
         &app.db,
@@ -3695,6 +3798,7 @@ async fn binary_file(
     )
     .await;
     let value = match read {
+        Ok(result) if caller_has(headers, &result.value) => return not_modified(&result.value),
         Ok(result) => result.value,
         Err(err) => return error_response(err),
     };
@@ -3768,11 +3872,7 @@ fn binary_response(value: &Value, body: axum::body::Body) -> Response {
         );
     }
     headers.insert(header::CONTENT_TYPE, content_type);
-    if let Some(etag) = value
-        .pointer("/meta/versionId")
-        .and_then(Value::as_str)
-        .and_then(|version| format!("W/\"{version}\"").parse().ok())
-    {
+    if let Some(etag) = version_etag(value) {
         headers.insert(header::ETAG, etag);
     }
     if let Some(context) = value
@@ -3842,16 +3942,13 @@ fn resource_response(
     location: Option<String>,
     xml: bool,
 ) -> Response {
-    let etag = value
-        .pointer("/meta/versionId")
-        .and_then(|item| item.as_str())
-        .map(|version| format!("W/\"{version}\""));
+    let etag = version_etag(&value);
     let mut response = render(status, value, xml);
     let headers = response.headers_mut();
     if let Some(location) = location.and_then(|value| value.parse().ok()) {
         headers.insert(header::LOCATION, location);
     }
-    if let Some(etag) = etag.and_then(|value| value.parse().ok()) {
+    if let Some(etag) = etag {
         headers.insert(header::ETAG, etag);
     }
     response
