@@ -153,6 +153,9 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 - **`REFHIR_DB_CHECKOUT_TIMEOUT` and `REFHIR_DB_STATEMENT_TIMEOUT`.** These limit the wait for a
   free database connection (default 30 seconds) and the run time of one Postgres statement
   (default 300 seconds). See [Configuration](docs/configuration.md).
+- **A `_filter` can say `not`.** `Patient?_filter=active eq true and not(phone pr true)` finds the
+  active Patients without a phone. The parentheses are part of the R4 grammar. Before, a filter with
+  `not(…)` was a `400`.
 
 ### Changed
 
@@ -179,6 +182,17 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   gateway. With SMART off, such a host does not start without one of them.
 - **MCP without a token checks `Host`.** A request whose `Host` is not the server's own is refused
   with `403`. To serve `/mcp` without SMART on a domain name, set `public_url`.
+- **A Subscription whose criteria the server cannot search by is refused.** Such a write was accepted
+  with `201`, and the Subscription was never told of anything. Now it is a `400` with the reason the
+  same `GET` is refused with, such as an unknown parameter or a `_filter` over its limits, and
+  nothing is written. A Subscription with the `status` `off` is not checked until it is turned on
+  ([Subscriptions](docs/fhir-api.md#subscriptions)).
+- **Subscription criteria are read as a URL.** A `+` in them is now a space, and `%` with two
+  hexadecimal digits is the character it encodes, as in the same `GET`. Before, both were matched as
+  they were written. **If a Subscription you have stored has a plus or an escape in its criteria,
+  check it**: write a plus as `%2B`, and a percent sign as `%25`. A date with a time zone such as
+  `+01:00` is refused, and one that is stored goes to `error`. In a text or a code there is no error:
+  `Patient?phone=+15550100` now looks for a value that starts with a space, as the `GET` does.
 - **Searches have limits.** A `_filter` is at most 4096 bytes and 32 levels deep. A chain or `_has`
   has at most 4 links. `_offset` is at most 100000. A page includes at most 5000 resources. A
   FHIRPath expression is at most 64 KB and has a work budget. See
@@ -291,6 +305,16 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Fixed
 
+- **A stored Subscription that the server cannot match says so.** When a new release or a package made
+  the server refuse the criteria of a Subscription, it stayed `active` and was told of nothing. Now
+  its `status` becomes `error`, and `error` has the reason. The server looks for these when it
+  starts, and when a resource is written that such a Subscription could not be told of. So a
+  Subscription with a `_filter` over the new limits goes to `error` at the upgrade
+  ([Subscriptions](docs/fhir-api.md#subscriptions)).
+- **Encoded Subscription criteria match.** `Patient?_filter=active%20eq%20true` was accepted and never
+  matched, although the same `GET` found the Patients. The same was true of `/Patient?active=true`.
+  The scopes of the token that writes a Subscription were checked for the decoded criteria, and are
+  now checked for exactly what is matched.
 - **A write with `If-None-Match: *` does not replace a resource that is there.** The header, and a
   Bundle entry's `request.ifNoneMatch`, were ignored, so a client that asked to create a resource
   only if nothing had its id wrote over the one that did. Now such a `PUT` answers `412` and writes
@@ -428,6 +452,41 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   comparisons of such quantities gave wrong answers. With canonical quantity search (above), a
   search in `mg/dL` also found values in `g/L` that are smaller. A database indexed by an earlier
   build of this release holds wrong quantity keys: build it again.
+- **`and` and `or` in a `_filter` are read left to right.** `and` was read before `or`, and R4 gives
+  neither precedence. So `active eq true or active eq false and active pr false` is
+  `(active eq true or active eq false) and active pr false`, which matches nothing, and no longer
+  finds the active Patients. **The answer of a filter that mixes `and` and `or` without parentheses
+  changes** when an `and` comes after an `or`. That holds for a search, a Subscription's criteria
+  and a live query: add parentheses to keep the old answer. Parentheses group as before.
+- **`pr` in a `_filter` answers the right way round.** `RelatedPerson?_filter=phone pr true` found the
+  people without a phone, and `phone pr false` those with one. Now `pr true` finds the resources that
+  have a value and `pr false` those that have none, as R4 says. **The answer to every `pr` changes**, so
+  a search, a Subscription's criteria or a live query that was written the wrong way round to get the
+  right answer must swap `true` and `false`. `pr TRUE` is read too, since R4 says that case does not
+  matter in a filter's values. `:missing` was right and is as before.
+- **`near:missing` finds the places without a position.** `Location?near:missing=true` found every
+  Location, and `near:missing=false` found none. Now `true` finds those without a position and `false`
+  those with one. `near pr` in a `_filter`, which asks the opposite, had the same fault. A position
+  without both a latitude and a longitude counts as none, as no `near` search can find it. The same is
+  fixed for a composite parameter of your own whose first component is a number or a quantity.
+- **A composite parameter that begins with a number or a quantity finds its matches.** A search by a
+  composite `SearchParameter` of your own, such as `quantity-code=gt5$72514-3`, found nothing when its
+  first component was a number or a quantity: it read index rows that are never written. It now checks
+  each resource instead. No re-index is needed. No R4 parameter is like this.
+- **A composite parameter in a package can be made of another package's parameters.** A package with a
+  composite `SearchParameter` whose components are parameters of R4, such as
+  `Observation-value-quantity` and `clinical-code`, installed without an error. A search by it then
+  answered `unsupported search parameter`, and installing the package again did not help. Now the
+  search works once both packages are installed, whichever came first. A database that has such a
+  parameter builds its index the next time the server starts, before it answers requests. A composite
+  that you write as a resource worked before, and does not change.
+- **A package's search parameter on `DomainResource` or `Resource` is searched.** A package that holds
+  such a `SearchParameter` and no resource types of its own installed without an error, and a search by
+  it answered `unsupported search parameter` on every type. Now it is searched on each type that is
+  installed, whichever package came first. A type that already has a parameter by that code keeps its
+  own. A database that has such a package builds the indexes the next time the server starts, before it
+  answers requests. A new version of the package builds them again. A parameter that you write as a
+  resource worked before, and does not change.
 - **`component-value-quantity` finds a blood pressure.** On an `Observation` with two or more
   components, the search found nothing. The expression `Observation.component.value as Quantity`
   failed on more than one value. A search expression now applies `as` to each value. This also
@@ -497,6 +556,29 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
     whose `_deceasedBoolean` or `_deceasedDateTime` has no value was found by `deceased=false`, and now
     by `deceased:missing=true`. The first start after an upgrade corrects the index entry of a Patient
     stored before, as schema migration 11 indexes it again.
+- **A quoted value in a GraphQL query is read whole.** The arguments of a field ended at the first
+  `)`, also inside quotes. So `{ PatientList(name: "Ann (Bee)") { id } }` searched for `Ann (Bee` and
+  returned whole resources, and a mutation whose `resource` held a `)` was a `400`. Now a `)`, a
+  brace, a comma or an escaped quote inside a quoted value reaches the search or the write as it is.
+  The escapes of a GraphQL string are read (`\"`, `\\`, `\n`, `\u00e9`), so a resource can be sent as
+  one, and arguments need no comma between them. A query with a quoted value or a parenthesis that is
+  not closed was answered as something else, and is now a `400`. Values in single quotes and values
+  with no quotes are read as before.
+- **GraphQL queries read their `variables`.** They were ignored, so `PatientList(name: $name)`
+  searched for the text `$name` and found nothing. Now a variable is the value the request sends for
+  it, or its default. One that is `null` or left out leaves its argument out, as GraphQL says, so
+  declare it `String!` where the search must not run without it: a request without a value for such a
+  variable is a `400`, as is a variable the query does not declare. A resource can be sent as the JSON
+  object it is.
+- **A GraphQL request answers every field it asks for.** Only the first field was answered, and the
+  rest were left out without a word: a mutation with two writes made one. Now each field is answered
+  under its name, or its alias (`old: PatientList(active: false)`), and mutations run in order. A field
+  that fails is `null` beside the others, with an entry in `errors` whose `path` names it, and what the
+  others wrote stays written: use a transaction Bundle where it must be all or nothing. When every
+  field fails, the status is the failure's, as for one field. A request that cannot be read as a whole
+  is a `400` that runs nothing: an argument that is missing, two fields with one name, a directive on a
+  field, or several operations with no `operationName`. The fields are capped by `max_bundle_entries`
+  and count against the rate limit and the quotas as the entries of a batch do.
 
 ### Security
 

@@ -12,7 +12,7 @@ use std::sync::RwLock;
 use postgres::{Client, NoTls};
 use refhir_persistence::{
     work, ConflictStrategy, ParamStatus, Persistence, PersistenceIndexEntry, StoredBackfill,
-    TimestampRange,
+    StoredSearchParameter, TimestampRange,
 };
 use refhir_postgres::test_support::with_database;
 use refhir_postgres::{PostgresPersistence, SharedConnections, SharedOptions};
@@ -411,4 +411,185 @@ fn a_stale_primary_is_refused_before_it_writes_for_any_job_of_the_type() {
     for dir in [dir, two, one] {
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// A package that means nothing without `minir4_dir`: a composite search parameter on Observation
+/// whose components are parameters of that package, and two on every `DomainResource`, whose types
+/// are in it. Patient has an `active` of its own there.
+fn dependent_package() -> PathBuf {
+    let dir = package("example.dependent", &[]);
+    for code in ["label", "active"] {
+        let parameter = json!({
+            "resourceType": "SearchParameter", "url": url(code), "name": code, "code": code,
+            "status": "active", "base": ["DomainResource"], "type": "token",
+            "expression": "Patient.identifier | Observation.code"
+        });
+        let file = dir.join(format!("SearchParameter-{code}.json"));
+        std::fs::write(file, parameter.to_string()).unwrap();
+    }
+    let component = |parameter: &str, expression: &str| {
+        json!({
+            "definition": format!("http://hl7.org/fhir/SearchParameter/{parameter}"),
+            "expression": expression
+        })
+    };
+    let parameter = json!({
+        "resourceType": "SearchParameter", "url": url("code-date"), "name": "code-date",
+        "code": "code-date", "status": "active", "base": ["Observation"], "type": "composite",
+        "expression": "Observation", "component": [
+            component("Observation-code", "code"),
+            component("clinical-date", "effectiveDateTime")
+        ]
+    });
+    let file = dir.join("SearchParameter-code-date.json");
+    std::fs::write(file, parameter.to_string()).unwrap();
+    dir
+}
+
+/// The search parameters of a package that depends on another are searched whichever of the two
+/// comes first, and in a database that an older release left as the package alone makes it. `open`
+/// gives a database of its own for each name.
+fn a_package_uses_what_is_in_another(open: &dyn Fn(&str) -> Opened) -> Vec<Process> {
+    let dependent = dependent_package();
+    let import = |process: &Process| {
+        let catalog = process.catalog.read().unwrap();
+        crate::import_resource(&process.db, &catalog, &patient("p1", true, "Ann")).unwrap();
+        for (id, code, date) in [
+            ("o1", "a", "2020-01-01"),
+            ("o2", "a", "2021-01-01"),
+            ("o3", "b", "2020-01-01"),
+        ] {
+            let body = json!({
+                "resourceType": "Observation", "id": id, "status": "final",
+                "code": {"coding": [{"system": "http://example.org/codes", "code": code}]},
+                "subject": {"reference": "Patient/p1"}, "effectiveDateTime": date
+            });
+            crate::import_resource(&process.db, &catalog, &body).unwrap();
+        }
+    };
+    let status = |process: &Process| {
+        let stored = process.store.load_search_parameters().unwrap();
+        let of = |param: &&StoredSearchParameter| param.code == "code-date";
+        stored.iter().find(of).unwrap().status
+    };
+    let assert_found = |process: &Process, case: &str| {
+        let catalog = process.catalog.read().unwrap();
+        assert!(!catalog.has_pending_parameters(), "{case}");
+        let on_date = "http://example.org/codes|a$2020-01-01";
+        for (type_name, code, value, found) in [
+            ("Observation", "code-date", on_date, "o1"),
+            ("Observation", "label", "http://example.org/codes|b", "o3"),
+            ("Observation", "active", "http://example.org/codes|b", "o3"),
+            ("Patient", "label", "http://hospital.example|mrn-p1", "p1"),
+            ("Patient", "active", "true", "p1"),
+        ] {
+            let case = format!("{case}: {type_name}?{code}={value}");
+            let path = format!("{type_name}/search");
+            let bundle = run(&process.db, &catalog, &path, &json!({ code: value }))
+                .unwrap_or_else(|err| panic!("{case}: {err:?}"))
+                .value;
+            assert_eq!(bundle["total"], 1, "{case}: {bundle}");
+            assert_eq!(bundle["entry"][0]["resource"]["id"], found, "{case}");
+        }
+    };
+
+    let last = start(open("last"));
+    last.install(minir4_dir());
+    import(&last);
+    last.install(&dependent);
+    assert_found(&last, "the package that depends comes last");
+
+    let first = start(open("first"));
+    first.install(&dependent);
+    assert_eq!(status(&first), ParamStatus::Unsupported);
+    first.install(minir4_dir());
+    import(&first);
+    assert_found(&first, "the package that depends comes first");
+
+    // What a release before this one left: nothing looked at the package after it was stored.
+    let old = start(open("old"));
+    old.install(minir4_dir());
+    import(&old);
+    stage_package_dir(old.store.as_ref(), &old.db, &old.catalog, &dependent).unwrap();
+    assert_eq!(status(&old), ParamStatus::Unsupported);
+    drop(old);
+    let upgraded = start(open("old"));
+    run_backfills(upgraded.store.as_ref(), &upgraded.db, &upgraded.catalog).unwrap();
+    assert_found(&upgraded, "an older release stored it");
+
+    // The version that is replaced takes none of the index with it.
+    let manifest = json!({
+        "name": "example.dependent", "version": "1.1.0", "fhirVersion": "4.0.1"
+    });
+    std::fs::write(dependent.join("package.json"), manifest.to_string()).unwrap();
+    first.install(&dependent);
+    collect_superseded(first.store.as_ref(), &first.db, &first.catalog);
+    assert_eq!(first.store.load_packages().unwrap().len(), 2);
+    assert_found(&first, "a newer version of the package that depends");
+
+    let _ = std::fs::remove_dir_all(dependent);
+    vec![last, first, upgraded]
+}
+
+#[test]
+fn a_package_uses_what_is_in_another_on_sqlite() {
+    let dir = temp_dir("composite");
+    a_package_uses_what_is_in_another(&|name| {
+        let store = SqlitePersistence::open(&dir.join(format!("{name}.sqlite"))).unwrap();
+        (Arc::new(store.clone()), Arc::new(store))
+    });
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The copy of the package that the tenants share is what the package alone makes it. Each tenant
+/// has it as its own packages complete it, and two that have the same still share a catalog.
+#[test]
+fn a_package_uses_what_is_in_another_for_each_tenant() {
+    let Some(url) = postgres_database("composite") else {
+        return;
+    };
+    for name in ["last", "first", "old", "alone"] {
+        refhir_postgres::create_tenant(&url, name).unwrap();
+    }
+    let options = SharedOptions {
+        pool_size: 4,
+        create_schema: false,
+    };
+    let shared = SharedConnections::connect(&url, &options).unwrap();
+    let open = |name: &str| -> Opened {
+        let store = PostgresPersistence::open_tenant(&shared, name, 2).unwrap();
+        (Arc::new(store.clone()), Arc::new(store))
+    };
+    let tenants = a_package_uses_what_is_in_another(&open);
+
+    let dependent = dependent_package();
+    let alone = start(open("alone"));
+    alone.install(&dependent);
+    let stored = alone.store.load_search_parameters().unwrap();
+    let mut stored: Vec<_> = stored
+        .iter()
+        .map(|param| (param.code.as_str(), param.base.as_str(), param.status))
+        .collect();
+    stored.sort_by_key(|(code, ..)| *code);
+    assert_eq!(
+        stored,
+        [
+            ("active", "DomainResource", ParamStatus::Ready),
+            ("code-date", "Observation", ParamStatus::Unsupported),
+            ("label", "DomainResource", ParamStatus::Ready),
+        ]
+    );
+
+    let [last, _, upgraded] = &tenants[..] else {
+        panic!("three tenants");
+    };
+    for tenant in [last, upgraded] {
+        assert!(crate::share_catalog(tenant.store.as_ref(), &tenant.catalog).unwrap());
+    }
+    let (last, upgraded) = (
+        last.catalog.read().unwrap(),
+        upgraded.catalog.read().unwrap(),
+    );
+    assert!(last.shares_definitions_with(&upgraded));
+    let _ = std::fs::remove_dir_all(dependent);
 }

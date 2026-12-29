@@ -11574,6 +11574,9 @@ mod or_and_iterate {
             crate::patch::parse_query("status=free,busy&status=free&_include=a&_include=b");
         assert_eq!(params["status"], "free,busy\u{1f}free");
         assert_eq!(params["_include"], "a,b");
+        // A `%` that begins no escape is itself, as it is in a `GET`.
+        let params = crate::patch::parse_query("code=5%25&name=5%a\u{eb}");
+        assert_eq!((&*params["code"], &*params["name"]), ("5%", "5%a\u{eb}"));
     }
 
     fn entries(harness: &Harness, type_name: &str, args: Value) -> Vec<(String, String)> {
@@ -13032,6 +13035,36 @@ mod near_search {
             assert_eq!(found(&harness, query), want, "near={query}");
         }
         assert!(hits > 20_000, "the queries find something: {hits}");
+
+        // The places with no value are those that no `near` finds, at any distance: a position
+        // without both of its coordinates is not a place, and one that is off the map is.
+        let unplaced = ["half", "nowhere", "text"];
+        let placed: Vec<&str> = places
+            .iter()
+            .map(|place| place["id"].as_str().unwrap())
+            .filter(|id| !unplaced.contains(id))
+            .collect();
+        for (name, value, has_position) in [
+            ("near:missing", "true", false),
+            ("near:missing", "false", true),
+            ("_filter", "near pr true", true),
+            ("_filter", "near pr false", false),
+        ] {
+            let mut got = ids(&search(&harness, &[(name, value)]).0);
+            got.sort();
+            let mut want = if has_position {
+                placed.clone()
+            } else {
+                unplaced.to_vec()
+            };
+            want.sort();
+            assert!(
+                got == want,
+                "{name}={value}: {} found, {} expected",
+                got.len(),
+                want.len()
+            );
+        }
     }
 
     #[test]

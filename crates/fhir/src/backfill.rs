@@ -8,18 +8,20 @@
 //! are read in pages ([`DocumentIds`]) and the keys that are stored already in windows
 //! ([`StoredKeys`]). The build of text rows (`text.rs`) reads a type with the same two.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::{Arc, RwLock};
 
 use refhir_database::{CommitError, Database, IndexPut};
 use refhir_persistence::{
-    ConformanceStore, IndexScanEntry, ParamStatus, PersistError, PersistenceReader, StoredBackfill,
+    ConformanceStore, IndexScanEntry, NewSearchParameter, ParamStatus, PersistError,
+    PersistenceReader, StoredBackfill, StoredSearchParameter,
 };
 use refhir_types::{IndexId, Interval, Order, TabletId, Timestamp};
 
 use crate::catalog::{pending_index_keys, Catalog};
 use crate::error::FhirError;
-use crate::package::publish_parameters;
+use crate::extract;
+use crate::package::{parameter_kinds, publish_parameters};
 use crate::run::MAX_OCC_FAILURES;
 
 /// How much a backfill holds in memory at once. The server runs with the default; the tests set
@@ -61,10 +63,14 @@ pub fn run_backfills_within(
     catalog: &RwLock<Catalog>,
     limits: Limits,
 ) -> Result<(), FhirError> {
+    let mut parameters = store.load_search_parameters()?;
+    complete_parameters(store, db, catalog, &mut parameters)?;
     let mut jobs = store.load_backfills()?;
-    if requeue_stranded_backfills(store, db, &jobs)? {
+    if requeue_stranded_backfills(store, db, &jobs, &parameters)? {
         jobs = store.load_backfills()?;
     }
+    // Publishing below loads them again: the two are not held at once.
+    drop(parameters);
     let mut types: BTreeMap<String, Vec<StoredBackfill>> = BTreeMap::new();
     for job in jobs.into_iter().filter(|job| !job.done) {
         types.entry(job.tablet.clone()).or_default().push(job);
@@ -171,6 +177,105 @@ fn backfill_type(
     Ok(true)
 }
 
+/// Complete the search parameters of the packages with what is installed now, queue a backfill for
+/// what that adds, and change the statuses in `parameters` to match.
+///
+/// A package is read alone, so that every tenant that shares it stores the same rows. It cannot say
+/// then what depends on another package, which may come before it or after it:
+///
+/// - A composite whose components are parameters of another package is stored as unsupported. It
+///   waits for its index once the server can compile it, as does a parameter that an older release
+///   could not compile.
+/// - `Resource` and `DomainResource` as a base stand for resource types that the package does not
+///   have. The parameter is given a row for each type that is installed. A type that has a
+///   parameter by that code keeps the one it has.
+fn complete_parameters(
+    store: &dyn ConformanceStore,
+    db: &Database,
+    catalog: &RwLock<Catalog>,
+    parameters: &mut [StoredSearchParameter],
+) -> Result<(), FhirError> {
+    let incomplete = |parameter: &StoredSearchParameter| {
+        parameter.status == ParamStatus::Unsupported
+            || matches!(parameter.base.as_str(), "Resource" | "DomainResource")
+    };
+    if !parameters.iter().any(incomplete) {
+        return Ok(());
+    }
+    let kinds = parameter_kinds(parameters);
+    let types = catalog.read().expect("catalog").resource_types();
+    let mut held: HashSet<(String, String)> = parameters
+        .iter()
+        .map(|parameter| (parameter.base.clone(), parameter.code.clone()))
+        .collect();
+    let mut added: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
+    for parameter in parameters
+        .iter_mut()
+        .filter(|parameter| incomplete(parameter))
+    {
+        let Ok(json) = serde_json::from_str(&parameter.json) else {
+            continue;
+        };
+        if extract::compile_parameter(&json, &kinds).is_none() {
+            continue;
+        }
+        let waits = added.entry(parameter.package_id).or_default();
+        if parameter.status == ParamStatus::Unsupported {
+            store.set_search_parameter_status(
+                parameter.package_id,
+                &parameter.url,
+                &parameter.base,
+                ParamStatus::Pending,
+            )?;
+            parameter.status = ParamStatus::Pending;
+            waits.insert(parameter.base.clone());
+        }
+        for base in &types {
+            if !refhir_fhirpath::is_kind_of(base, &parameter.base)
+                || !held.insert((base.clone(), parameter.code.clone()))
+            {
+                continue;
+            }
+            let row = NewSearchParameter {
+                url: parameter.url.clone(),
+                base: base.clone(),
+                code: parameter.code.clone(),
+                param_type: parameter.param_type.clone(),
+                expression: parameter.expression.clone(),
+                status: ParamStatus::Pending,
+                json: parameter.json.clone(),
+            };
+            store.upsert_search_parameter(parameter.package_id, &row)?;
+            waits.insert(base.clone());
+        }
+    }
+    added.retain(|_, bases| !bases.is_empty());
+    if added.is_empty() {
+        return Ok(());
+    }
+    // Writers index the parameters from here on, so the watermark is read after it.
+    publish_parameters(store, catalog)?;
+    let watermark = watermark(db)?;
+    for (package_id, bases) in added {
+        let bases: Vec<String> = bases.into_iter().collect();
+        tracing::info!(
+            target: "refhir_engine",
+            "what is installed now makes more search parameters of package {package_id} work, on \
+             {} resource type(s); building their indexes",
+            bases.len()
+        );
+        store.insert_backfills(package_id, watermark, &bases)?;
+    }
+    Ok(())
+}
+
+/// What a job queued now records: a document written after it is indexed by its writer.
+fn watermark(db: &Database) -> Result<i64, FhirError> {
+    db.latest_ts()
+        .to_i64()
+        .map_err(|_| FhirError::Storage("watermark timestamp does not fit".into()))
+}
+
 /// Queue a backfill for each search parameter that is pending and has no unfinished job, and say
 /// whether any was queued. An install stores a package before it queues the jobs (they follow the
 /// publish), so one that stopped in between, killed while the catalog was rebuilt, leaves its
@@ -181,9 +286,10 @@ fn requeue_stranded_backfills(
     store: &dyn ConformanceStore,
     db: &Database,
     jobs: &[StoredBackfill],
+    parameters: &[StoredSearchParameter],
 ) -> Result<bool, FhirError> {
     let mut stranded: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
-    for parameter in store.load_search_parameters()? {
+    for parameter in parameters {
         if parameter.status != ParamStatus::Pending {
             continue;
         }
@@ -194,16 +300,13 @@ fn requeue_stranded_backfills(
             stranded
                 .entry(parameter.package_id)
                 .or_default()
-                .insert(parameter.base);
+                .insert(parameter.base.clone());
         }
     }
     if stranded.is_empty() {
         return Ok(false);
     }
-    let watermark = db
-        .latest_ts()
-        .to_i64()
-        .map_err(|_| FhirError::Storage("watermark timestamp does not fit".into()))?;
+    let watermark = watermark(db)?;
     for (package_id, bases) in stranded {
         let bases: Vec<String> = bases.into_iter().collect();
         tracing::warn!(

@@ -275,7 +275,10 @@ A history of a resource, of a type, or of the server comes in pages, newest firs
 
 - The full R4 `SearchParameter` set is compiled into indexes. Parameters from other installed
   packages, and `SearchParameter` resources you write, are added and backfilled in the
-  background.
+  background. The components of a composite can be parameters of another package. It can be searched
+  once both packages are installed, whichever came first. A package's parameter on `Resource` or
+  `DomainResource` is searched on every such type that is installed, except a type that already has a
+  parameter by that code, which keeps its own.
 - Chaining (`Observation?subject:Patient.name=ann`), reverse chaining (`_has`), `_include` and
   `_revinclude`, and compartment search (`GET /Patient/123/Observation`) all work.
 - **A chain that names no type searches each type that its reference parameter can refer to.**
@@ -401,7 +404,9 @@ A history of a resource, of a type, or of the server comes in pages, newest firs
   whose value is above 5. It does not read every Observation with the code. This applies when the
   first component is a token and the second is a number, a quantity, or a date. The index holds a
   quantity by its value. When the search names a unit, the match checks the unit. Without `_sort`,
-  the matches come in the order of the value.
+  the matches come in the order of the value. A composite of your own whose first component is a
+  number or a quantity has no index: a search by it alone reads every resource of the type. Put the
+  token first.
 - **`near` finds places by distance** (`Location?near=6.45|3.40|10|km`: latitude, longitude, then
   the distance and its units). The units are kilometers when they are left out (`mi` is miles). A
   search that names no distance reaches 10. A place is found when it is no farther from the
@@ -439,6 +444,8 @@ A history of a resource, of a type, or of the server comes in pages, newest firs
 - `_revinclude=*` is a `400`: name the parameter that points at the match. The escapes `\$` and
   `\|` in a search value are not interpreted.
 - An unknown search parameter is a `400`, not silently ignored.
+- `and` and `or` in a `_filter` are read left to right, with no precedence between them, as R4 says:
+  `a or b and c` is `(a or b) and c`. Use parentheses to group another way.
 - **A control the server cannot apply is refused too, and never shown as if it had been.** The
   `self` link of a search holds what the server used. So `_sort=bogus` (no such parameter) is a
   `400` that names the term. So is `_sort` by a number, quantity, or age parameter (the server
@@ -1039,7 +1046,14 @@ See [the protocol](sync-protocol.md#mutation).
 
 Beyond REST:
 
-- **GraphQL** at `POST /graphql`. In a tenant over its
+- **GraphQL** at `POST /graphql`. `{ PatientList(name: "Ann") { id } }` searches,
+  `{ Patient(id: "a") { id } }` reads, and `mutation M($p: Patient!) { PatientCreate(resource: $p) { id } }`
+  writes, as `PatientUpdate`, `PatientPatch` and `PatientDelete` do. `variables` are read, with their
+  defaults. One that is `null` or left out leaves its argument out, so a search runs without it:
+  declare it `String!` where it must have a value. A request may ask for several fields, each
+  answered under its name or alias. Mutations run in order, and one that fails undoes none of the
+  others: it is `null`, with an entry in `errors` whose `path` names it. `operationName` picks one of
+  several operations. In a tenant over its
   [`storage_bytes` limit](clustering.md#connections-and-limits-per-tenant), a mutation other than a
   delete is a `507`.
 - **Subscriptions.** `Subscription` resources with a `rest-hook` or `websocket` channel are
@@ -1154,6 +1168,26 @@ it:
   has not gone out yet does not go out if the Subscription has been deleted or set to `off`. It also
   does not go out after a change to `channel.type`, `channel.endpoint`, or `criteria`. A change to
   `channel.header` applies to it.
+
+**How criteria are read.** As the same `GET`: R4 gives criteria "the same interpretation as if they
+were appended to the base URL". A `%` escape is decoded, `&` ends a parameter unless it is written
+`%26`, and a `+` is a space. Write a plus as `%2B` (`Observation?date=ge2026-01-01T00:00:00%2B01:00`)
+and a percent sign as `%25`. A `/` before the type is allowed, and so is text outside ASCII that is
+not escaped.
+
+**Criteria the server cannot search by** match nothing, so it says so:
+
+- A write of a Subscription with such criteria is refused with `400`, and the message is the one the
+  `GET` is refused with: an unknown type or parameter, a value that its parameter cannot read, a
+  `_filter` over its [limits](#limits-on-expressions). Nothing is written. A Subscription whose
+  `status` is `off` is told of nothing, so it is taken as it is, and checked when it is turned on.
+- One that is stored already gets `status` `error`, with the reason in `error`. The server looks for
+  these when it starts, since a new release can refuse what the one before it took. It also does so
+  when a resource of the type is written that such a Subscription could not be told of, since a
+  package can change or remove a parameter.
+- To mend it, write criteria that the server can search by, and set `status` to `active`. If the
+  server can search by them again as they are, the next notification that gets through does that.
+  What was written in between is not notified: search for it with `_lastUpdated`.
 
 **Who may write one.** A Subscription is sent everything its criteria match. So with SMART, the
 token that writes one, or opens its `$websocket`, must be allowed to search all of that without a
@@ -1326,7 +1360,8 @@ implemented). Frames from the client are ignored. The route is a `404` unless `{
 the criteria reach, as for a token that writes a Subscription. One Subscription can have several
 sockets. A notification made while no socket is connected is lost. When the server makes more
 notifications, it disconnects a client that is more than 1024 notifications behind. Delivery does not
-wait for a slow client. `status` never changes for this channel, since there is no delivery to fail.
+wait for a slow client. There is no delivery to fail, so `status` becomes `error` for this channel
+only when the server cannot search by the `criteria`.
 
 R5 topic-based Subscriptions (`SubscriptionTopic`) are not supported.
 
